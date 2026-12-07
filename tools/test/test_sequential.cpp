@@ -12,6 +12,7 @@
 #include "json.hpp"
 
 #include "NAM/get_dsp.h"
+#include "NAM/linear.h"
 #include "NAM/sequential.h"
 #include "allocation_tracking.h"
 
@@ -19,6 +20,20 @@ namespace test_sequential
 {
 namespace
 {
+
+class CountingLinear : public nam::Linear
+{
+public:
+  using Linear::Linear;
+
+  void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames) override
+  {
+    frames_processed += num_frames;
+    Linear::process(input, output, num_frames);
+  }
+
+  int frames_processed = 0;
+};
 
 class TemporaryNamFile
 {
@@ -186,6 +201,26 @@ void test_sequential_process_matches_manual_series()
 
   for (size_t i = 0; i < input.size(); ++i)
     assert(std::abs(actual[i] - expected[i]) < 1.0e-7);
+}
+
+void test_sequential_prewarm_skips_linear_processing()
+{
+  std::vector<std::unique_ptr<nam::DSP>> models;
+  auto first = std::make_unique<CountingLinear>(1, 1, 2, true, std::vector<float>{1.0f, 0.0f, 0.5f});
+  const auto* counter = first.get();
+  models.push_back(std::move(first));
+  models.push_back(std::make_unique<nam::Linear>(1, 1, 3, false, std::vector<float>{0.0f, 0.0f, 2.0f}));
+  nam::sequential::SequentialModel model(std::move(models), 48000.0);
+
+  model.Reset(48000.0, 16);
+  assert(counter->frames_processed == 0);
+
+  NAM_SAMPLE input = 0.0;
+  NAM_SAMPLE output = 0.0;
+  NAM_SAMPLE* input_ptr = &input;
+  NAM_SAMPLE* output_ptr = &output;
+  model.process(&input_ptr, &output_ptr, 1);
+  assert(output == 1.0);
 }
 
 void test_sequential_process_is_realtime_safe_after_warmup()
