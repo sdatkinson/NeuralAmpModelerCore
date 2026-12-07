@@ -599,6 +599,8 @@ nam::wavenet::WaveNet::WaveNet(const int in_channels,
 : DSP(in_channels, wave_net_output_channels(layer_array_params, with_head, head_params), expected_sample_rate)
 , _condition_dsp(std::move(condition_dsp))
 , _head_scale(head_scale)
+, _cached_prewarm_input(in_channels)
+, _cached_prewarm_output(NumOutputChannels())
 {
   // Assert that if there's a condition DSP, its input is compatible with what it'll get from this WaveNet:
   if (this->_condition_dsp != nullptr)
@@ -737,22 +739,45 @@ void nam::wavenet::WaveNet::SetPrewarmOnReset(const bool prewarmOnReset)
     this->_condition_dsp->SetPrewarmOnReset(prewarmOnReset);
 }
 
-void nam::wavenet::WaveNet::prewarm()
+bool nam::wavenet::WaveNet::ConstantInputGivesConstantOutput() const
 {
-  if (HasCachedPrewarmState())
+  return _condition_dsp == nullptr || _condition_dsp->ConstantInputGivesConstantOutput();
+}
+
+void nam::wavenet::WaveNet::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  // A conditioning model can carry state that the WaveNet cache cannot restore.
+  if (_condition_dsp != nullptr)
   {
-    PrewarmFromCache();
+    DSP::prewarm(constantInput, constantOutput);
     return;
   }
 
-  DSP::prewarm();
-  CacheStateAsPrewarmed();
+  if (GetMaxBufferSize() == 0)
+    SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+  const bool input_matches = constantInput == nullptr
+                               ? std::all_of(_cached_prewarm_input.begin(), _cached_prewarm_input.end(),
+                                             [](NAM_SAMPLE x) { return x == 0; })
+                               : std::equal(_cached_prewarm_input.begin(), _cached_prewarm_input.end(), constantInput);
+  if (input_matches && HasCachedPrewarmState())
+    PrewarmFromCache();
+  else
+  {
+    DSP::prewarm(constantInput, _cached_prewarm_output.data());
+    if (constantInput == nullptr)
+      std::fill(_cached_prewarm_input.begin(), _cached_prewarm_input.end(), (NAM_SAMPLE)0.0);
+    else
+      std::copy_n(constantInput, NumInputChannels(), _cached_prewarm_input.begin());
+    CacheStateAsPrewarmed();
+  }
+
+  if (constantOutput != nullptr)
+    std::copy(_cached_prewarm_output.begin(), _cached_prewarm_output.end(), constantOutput);
 }
 
 bool nam::wavenet::WaveNet::HasCachedPrewarmState() const
 {
-  if (_condition_dsp != nullptr)
-    return false;
   if (!std::all_of(_layer_arrays.begin(), _layer_arrays.end(),
                    [](const detail::LayerArray& layer_array) { return layer_array.HasCachedPrewarmState(); }))
     return false;
@@ -769,8 +794,6 @@ void nam::wavenet::WaveNet::PrewarmFromCache()
 
 void nam::wavenet::WaveNet::CacheStateAsPrewarmed()
 {
-  if (_condition_dsp != nullptr)
-    return;
   for (auto& layer_array : _layer_arrays)
     layer_array.CacheStateAsPrewarmed();
   if (_post_stack_head != nullptr)

@@ -68,7 +68,7 @@ void RingBuffer::CacheLastWrittenSample(Eigen::VectorXf& destination) const
   destination = _storage.col(_write_pos - 1);
 }
 
-void RingBuffer::FillWithSample(const Eigen::VectorXf& sample)
+void RingBuffer::FillWithSample(const Eigen::Ref<const Eigen::VectorXf>& sample)
 {
   assert(sample.size() == _storage.rows());
   _storage.colwise() = sample;

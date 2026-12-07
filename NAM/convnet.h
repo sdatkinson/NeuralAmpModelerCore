@@ -152,6 +152,9 @@ public:
   void SetMaxBufferSize(const int maxBufferSize) override;
 
   int GetPrewarmSamples() override { return mPrewarmSamples; };
+  using DSP::prewarm;
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
+  bool ConstantInputGivesConstantOutput() const override { return true; }
 
 protected:
   std::vector<ConvNetBlock> _blocks;

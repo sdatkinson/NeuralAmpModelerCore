@@ -360,6 +360,29 @@ void test_cached_prewarm_dsp(nam::DSP& dsp, int channels, const std::string& imp
 
   const auto actual = process_dsp(dsp, input, block_size);
   compare(expected, actual, channels, block_size, /*tol=*/1.0e-12);
+
+  const NAM_SAMPLE constant = 0.625;
+  NAM_SAMPLE expected_constant_output;
+  dsp.DSP::prewarm(&constant, &expected_constant_output);
+  const std::vector<NAM_SAMPLE> probe(input.begin(), input.begin() + block_size);
+  const auto expected_after_constant = process_dsp(dsp, probe, block_size);
+
+  NAM_SAMPLE actual_constant_output;
+  dsp.prewarm(&constant, &actual_constant_output);
+  assert(actual_constant_output == expected_constant_output);
+  const auto actual_after_constant = process_dsp(dsp, probe, block_size);
+  compare(expected_after_constant, actual_after_constant, channels, block_size, /*tol=*/1.0e-12);
+
+  allocation_tracking::run_allocation_test_no_allocations(
+    nullptr, [&]() { dsp.prewarm(&constant, &actual_constant_output); }, nullptr, test_name.c_str());
+  assert(actual_constant_output == expected_constant_output);
+  const auto actual_after_cached_constant = process_dsp(dsp, probe, block_size);
+  compare(expected_after_constant, actual_after_cached_constant, channels, block_size, /*tol=*/1.0e-12);
+
+  dsp.prewarm();
+  const auto actual_after_silence = process_dsp(dsp, probe, block_size);
+  const std::vector<NAM_SAMPLE> expected_after_silence(expected.begin(), expected.begin() + block_size);
+  compare(expected_after_silence, actual_after_silence, channels, block_size, /*tol=*/1.0e-12);
 }
 
 void test_cached_prewarm(int channels)

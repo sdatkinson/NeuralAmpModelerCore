@@ -365,6 +365,9 @@ int main()
   test_sequential::test_sequential_loads_from_file_path();
   test_sequential::test_sequential_process_matches_manual_series();
   test_sequential::test_sequential_prewarm_skips_linear_processing();
+  test_sequential::test_sequential_prewarm_propagates_multichannel_constants();
+  test_sequential::test_sequential_prewarm_matches_full_chain_processing();
+  test_sequential::test_sequential_prewarm_falls_back_for_varying_output();
   test_sequential::test_sequential_process_is_realtime_safe_after_warmup();
   test_sequential::test_sequential_rejects_blocks_larger_than_reset_maximum();
   test_sequential::test_sequential_rejects_lowercase_architecture();

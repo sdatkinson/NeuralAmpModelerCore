@@ -56,7 +56,7 @@ public:
   void CacheLastWrittenSample(Eigen::VectorXf& destination) const;
 
   /// \brief Fill the buffer with a constant sample and restore its initial write position
-  void FillWithSample(const Eigen::VectorXf& sample);
+  void FillWithSample(const Eigen::Ref<const Eigen::VectorXf>& sample);
 
 private:
   // Wrap buffer when approaching end (called automatically if needed)

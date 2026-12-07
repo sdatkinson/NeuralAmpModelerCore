@@ -505,6 +505,15 @@ void SlimmableWavenet::prewarm()
     pending->model->prewarm();
 }
 
+void SlimmableWavenet::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  const auto pending = _pending_load_acquire();
+  if (_active_model)
+    _active_model->prewarm(constantInput, pending ? nullptr : constantOutput);
+  if (pending)
+    pending->model->prewarm(constantInput, constantOutput);
+}
+
 void SlimmableWavenet::Reset(const double sampleRate, const int maxBufferSize)
 {
   _current_sample_rate = sampleRate;

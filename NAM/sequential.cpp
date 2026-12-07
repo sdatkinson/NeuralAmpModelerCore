@@ -144,9 +144,35 @@ void SequentialModel::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int
   }
 }
 
-void SequentialModel::prewarm()
+bool SequentialModel::ConstantInputGivesConstantOutput() const
 {
-  DSP::prewarm();
+  return std::all_of(_models.begin(), _models.end(),
+                     [](const auto& model) { return model->ConstantInputGivesConstantOutput(); });
+}
+
+void SequentialModel::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  if (!ConstantInputGivesConstantOutput())
+  {
+    DSP::prewarm(constantInput, constantOutput);
+    return;
+  }
+
+  if (GetMaxBufferSize() == 0)
+    SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+  // Once each stage has settled, its output is the constant input to the next stage.
+  std::vector<NAM_SAMPLE> previous_output;
+  std::vector<NAM_SAMPLE> stage_output;
+  const NAM_SAMPLE* stage_input = constantInput;
+  for (size_t i = 0; i + 1 < _models.size(); ++i)
+  {
+    stage_output.resize(_models[i]->NumOutputChannels());
+    _models[i]->prewarm(stage_input, stage_output.data());
+    previous_output.swap(stage_output);
+    stage_input = previous_output.data();
+  }
+  _models.back()->prewarm(stage_input, constantOutput);
 }
 
 void SequentialModel::Reset(const double sampleRate, const int maxBufferSize)

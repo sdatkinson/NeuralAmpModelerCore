@@ -49,11 +49,14 @@ public:
   /// \brief Get the receptive field in samples at the current processing rate
   int GetPrewarmSamples() override { return this->_receptive_field; }
 
-  /// \brief Clear convolution history directly, without processing silence
+  using DSP::prewarm;
+
+  /// \brief Settle the convolution history for a constant input
   ///
-  /// Preserves coefficients and FFT plans. May allocate if no maximum buffer
-  /// size has been configured yet.
-  void prewarm() override;
+  /// Preserves coefficients and configured FFT plans. May allocate while sizing
+  /// buffers or prewarming FFT convolution for nonzero input.
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
+  bool ConstantInputGivesConstantOutput() const override { return true; }
 
   /// \brief Whether the training sample rate is known, finite, and positive
   bool SupportsArbitrarySampleRate() override;

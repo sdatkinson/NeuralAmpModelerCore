@@ -148,16 +148,43 @@ nam::Linear::Linear(const int in_channels, const int out_channels, const int rec
 
 nam::Linear::~Linear() = default;
 
-void nam::Linear::prewarm()
+void nam::Linear::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
 {
   if (mMaxBufferSize == 0)
     SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
 
-  for (auto& input : this->_input_buffers)
-    std::fill(input.begin(), input.end(), 0.0f);
+  const int in_channels = NumInputChannels();
+  const int out_channels = NumOutputChannels();
+  const bool silent = constantInput == nullptr
+                      || std::all_of(constantInput, constantInput + in_channels, [](NAM_SAMPLE x) { return x == 0; });
+  if (this->_fft_state != nullptr && !silent)
+  {
+    // Populate the FFT partitions and overlap-add ring by processing the constant signal.
+    DSP::prewarm(constantInput, constantOutput);
+    return;
+  }
+
+  for (int ch = 0; ch < in_channels; ++ch)
+  {
+    auto& input = this->_input_buffers[ch];
+    std::fill(input.begin(), input.end(), silent ? 0.0f : (float)constantInput[ch]);
+  }
   for (auto& output : this->_output_buffers)
     std::fill(output.begin(), output.end(), 0.0f);
   this->_reset_input_buffer();
+
+  if (constantOutput != nullptr)
+  {
+    std::copy(this->_bias.begin(), this->_bias.end(), constantOutput);
+    if (!silent)
+      for (int path = 0; path < std::max(in_channels, out_channels); ++path)
+      {
+        const int input_channel = in_channels == 1 ? 0 : path;
+        const int output_channel = out_channels == 1 ? 0 : path;
+        const Eigen::Map<const Eigen::VectorXf> history(this->_input_buffers[input_channel].data(), _receptive_field);
+        constantOutput[output_channel] += this->_weight[this->_kernel_index(path)].dot(history);
+      }
+  }
 
   if (this->_fft_state == nullptr)
     return;
