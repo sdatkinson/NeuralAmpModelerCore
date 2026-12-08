@@ -120,11 +120,16 @@ private:
 
   int mPrewarmSamples = 0; // Pre-compute during initialization
 
+  /// Number of frames needed to fill the convolution histories in the layer arrays and optional post-stack head.
+  /// When the conditioning DSP settles to a constant, prewarm it separately, then use this count for the WaveNet pass.
+  int _stack_prewarm_samples = 0;
+
   std::vector<NAM_SAMPLE> _cached_prewarm_input;
   std::vector<NAM_SAMPLE> _cached_prewarm_output;
   bool HasCachedPrewarmState() const;
   void PrewarmFromCache();
   void CacheStateAsPrewarmed();
+  void PrewarmStack(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput);
 };
 
 /// \brief Configuration for a WaveNet model

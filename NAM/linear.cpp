@@ -7,6 +7,7 @@
 #include <complex>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 #include "registry.h"
@@ -102,6 +103,7 @@ struct nam::LinearFFTState
     int num_partitions = 0;
     bool runs_inline = false;
     std::vector<std::vector<std::vector<Complex>>> kernel_spectra;
+    std::vector<std::vector<double>> constant_block_outputs;
     std::vector<TierChannelState> channels;
   };
 
@@ -155,50 +157,45 @@ void nam::Linear::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantO
 
   const int in_channels = NumInputChannels();
   const int out_channels = NumOutputChannels();
-  const bool silent = constantInput == nullptr
-                      || std::all_of(constantInput, constantInput + in_channels, [](NAM_SAMPLE x) { return x == 0; });
-  if (this->_fft_state != nullptr && !silent)
-  {
-    // Populate the FFT partitions and overlap-add ring by processing the constant signal.
-    DSP::prewarm(constantInput, constantOutput);
-    return;
-  }
-
   for (int ch = 0; ch < in_channels; ++ch)
   {
     auto& input = this->_input_buffers[ch];
-    std::fill(input.begin(), input.end(), silent ? 0.0f : (float)constantInput[ch]);
+    std::fill(input.begin(), input.end(), constantInput == nullptr ? 0.0f : (float)constantInput[ch]);
   }
   for (auto& output : this->_output_buffers)
     std::fill(output.begin(), output.end(), 0.0f);
   this->_reset_input_buffer();
 
+  if (this->_fft_state != nullptr)
+    this->_prewarm_fft();
+
   if (constantOutput != nullptr)
   {
     std::copy(this->_bias.begin(), this->_bias.end(), constantOutput);
-    if (!silent)
-      for (int path = 0; path < std::max(in_channels, out_channels); ++path)
-      {
-        const int input_channel = in_channels == 1 ? 0 : path;
-        const int output_channel = out_channels == 1 ? 0 : path;
-        const Eigen::Map<const Eigen::VectorXf> history(this->_input_buffers[input_channel].data(), _receptive_field);
-        constantOutput[output_channel] += this->_weight[this->_kernel_index(path)].dot(history);
-      }
+    for (int path = 0; path < std::max(in_channels, out_channels); ++path)
+    {
+      const int input_channel = in_channels == 1 ? 0 : path;
+      const int output_channel = out_channels == 1 ? 0 : path;
+      const float value = this->_input_buffers[input_channel].front();
+      if (value != 0.0f)
+        constantOutput[output_channel] += this->_kernel_sums[this->_kernel_index(path)] * value;
+    }
   }
+}
 
-  if (this->_fft_state == nullptr)
-    return;
-
+void nam::Linear::_prewarm_fft()
+{
   auto& state = *this->_fft_state;
+  const int in_channels = NumInputChannels();
   state.sample_index = 0;
   for (auto& channel : state.output_channels)
     std::fill(channel.output_ring.begin(), channel.output_ring.end(), 0.0f);
   for (auto& tier : state.tiers)
-    for (auto& channel : tier.channels)
+    for (size_t path = 0; path < tier.channels.size(); ++path)
     {
+      auto& channel = tier.channels[path];
+      const float value = this->_input_buffers[in_channels == 1 ? 0 : path].front();
       std::fill(channel.input_time.begin(), channel.input_time.end(), 0.0f);
-      for (auto& spectrum : channel.input_spectra)
-        std::fill(spectrum.begin(), spectrum.end(), LinearFFTState::Complex{});
       std::fill(channel.accumulator.begin(), channel.accumulator.end(), LinearFFTState::Complex{});
       std::fill(channel.ifft_time.begin(), channel.ifft_time.end(), 0.0f);
       // Restore the staggered tier phases used by a newly initialized model.
@@ -209,6 +206,32 @@ void nam::Linear::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantO
       channel.job_ticks_remaining = 0;
       channel.job_block_start = 0;
       channel.job_active = false;
+
+      if (value == 0.0f)
+      {
+        for (auto& spectrum : channel.input_spectra)
+          std::fill(spectrum.begin(), spectrum.end(), LinearFFTState::Complex{});
+        continue;
+      }
+
+      // Every completed input block in the history has the same spectrum.
+      // Future writes replace all samples beyond input_pos before the next FFT.
+      std::fill_n(channel.input_time.begin(), tier.block_size, value);
+      const auto& spectrum = channel.input_spectra.front();
+      tier.fft.fwd(channel.input_spectra.front().data(), channel.input_time.data(), tier.fft_size);
+      for (size_t i = 1; i < channel.input_spectra.size(); ++i)
+        std::copy(spectrum.begin(), spectrum.end(), channel.input_spectra[i].begin());
+
+      // A completed block starts its contribution at block_start + offset.
+      // Seed the remaining overlap-add output of blocks that began before sample zero.
+      // The most recent completed block is included even if its job would still be pending.
+      const auto& block_output = tier.constant_block_outputs[this->_kernel_index((int)path)];
+      auto& ring = state.output_channels[path].output_ring;
+      const int output_size = (int)block_output.size();
+      for (int start = tier.offset - tier.block_size - channel.input_pos; start + output_size > 0;
+           start -= tier.block_size)
+        for (int i = std::max(0, -start); i < output_size; ++i)
+          ring[start + i] += (float)(value * block_output[i]);
     }
 }
 
@@ -265,11 +288,14 @@ void nam::Linear::SetMaxBufferSize(const int maxBufferSize)
 void nam::Linear::_configure_weights()
 {
   this->_weight.resize(this->_impulse_response.size());
+  this->_kernel_sums.resize(this->_impulse_response.size());
   for (size_t k = 0; k < this->_weight.size(); ++k)
   {
+    const auto& response = this->_impulse_response[k];
+    this->_kernel_sums[k] = std::accumulate(response.begin(), response.end(), 0.0);
     this->_weight[k].resize(this->_receptive_field);
     for (int i = 0; i < this->_receptive_field; ++i)
-      this->_weight[k](i) = this->_impulse_response[k][this->_receptive_field - 1 - i];
+      this->_weight[k](i) = response[this->_receptive_field - 1 - i];
   }
 }
 
@@ -327,19 +353,31 @@ void nam::Linear::_configure_fft_state()
     tier.num_partitions = partitions;
     tier.runs_inline = first_tier;
     tier.kernel_spectra.resize(this->_impulse_response.size());
+    tier.constant_block_outputs.resize(this->_impulse_response.size());
     std::vector<float> kernel_time(tier.fft_size, 0.0f);
     for (size_t k = 0; k < this->_impulse_response.size(); ++k)
     {
       auto& spectra = tier.kernel_spectra[k];
       spectra.assign(partitions, std::vector<LinearFFTState::Complex>(tier.spectrum_size));
+      std::vector<double> folded_tap_prefix(block_size + 1, 0.0);
       for (int partition = 0; partition < partitions; partition++)
       {
         std::fill(kernel_time.begin(), kernel_time.end(), 0.0f);
         const int start = offset + partition * block_size;
         const int partition_size = std::min(block_size, this->_receptive_field - start);
         std::copy_n(this->_impulse_response[k].begin() + start, partition_size, kernel_time.begin());
+        for (int i = 0; i < partition_size; ++i)
+          folded_tap_prefix[i + 1] += kernel_time[i];
         tier.fft.fwd(spectra[partition].data(), kernel_time.data(), tier.fft_size);
       }
+
+      // Convolving a block of ones with the folded partitions sums a sliding window of taps.
+      std::partial_sum(folded_tap_prefix.begin(), folded_tap_prefix.end(), folded_tap_prefix.begin());
+      auto& block_output = tier.constant_block_outputs[k];
+      block_output.resize(tier.fft_size - 1);
+      for (int i = 0; i < (int)block_output.size(); ++i)
+        block_output[i] = folded_tap_prefix[std::min(i + 1, block_size)]
+                          - folded_tap_prefix[std::max(i + 1 - block_size, 0)];
     }
 
     offset += partitions * block_size;

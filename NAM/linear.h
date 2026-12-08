@@ -53,8 +53,7 @@ public:
 
   /// \brief Settle the convolution history for a constant input
   ///
-  /// Preserves coefficients and configured FFT plans. May allocate while sizing
-  /// buffers or prewarming FFT convolution for nonzero input.
+  /// Preserves coefficients and configured FFT plans. May allocate while sizing buffers.
   void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
   bool ConstantInputGivesConstantOutput() const override { return true; }
 
@@ -92,6 +91,7 @@ private:
   // Keep the trained coefficients so repeated rate changes never compound interpolation error.
   std::vector<std::vector<float>> _original_impulse_response;
   std::vector<std::vector<float>> _impulse_response;
+  std::vector<double> _kernel_sums;
   LinearImplementation _requested_implementation;
   LinearImplementation _active_implementation;
   std::unique_ptr<LinearFFTState> _fft_state;
@@ -101,6 +101,7 @@ private:
   void _configure_weights();
   void _configure_implementation();
   void _configure_fft_state();
+  void _prewarm_fft();
   void _process_direct(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames);
   void _process_fft(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames);
   void _advance_fft_job(const int tier, const int channel);

@@ -105,7 +105,8 @@ int main()
   test_linear::test_channel_mapping_in_place();
   test_linear::test_prewarm_samples_tracks_receptive_field();
   test_linear::test_prewarm_before_reset();
-  test_linear::test_prewarm_clears_convolution_state();
+  test_linear::test_prewarm_sets_convolution_state();
+  test_linear::test_prewarm_constant_uses_resampled_weights();
   test_linear::test_arbitrary_sample_rate_capability();
   test_linear::test_sample_rate_known_values();
   test_linear::test_sample_rate_fractional_and_fft();
@@ -247,6 +248,7 @@ int main()
   test_wavenet::test_process_3in_2out_realtime_safe();
   test_wavenet::test_condition_processing::test_with_condition_dsp();
   test_wavenet::test_condition_processing::test_with_condition_dsp_multichannel();
+  test_wavenet::test_condition_processing::test_prewarm_linear_conditioner_separately();
 
   test_convnet::test_convnet_basic();
   test_convnet::test_convnet_batchnorm();
