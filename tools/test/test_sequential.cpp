@@ -11,7 +11,9 @@
 
 #include "json.hpp"
 
+#include "NAM/convnet.h"
 #include "NAM/get_dsp.h"
+#include "NAM/linear.h"
 #include "NAM/sequential.h"
 #include "allocation_tracking.h"
 
@@ -19,6 +21,36 @@ namespace test_sequential
 {
 namespace
 {
+
+class CountingLinear : public nam::Linear
+{
+public:
+  using Linear::Linear;
+
+  void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames) override
+  {
+    frames_processed += num_frames;
+    Linear::process(input, output, num_frames);
+  }
+
+  int frames_processed = 0;
+};
+
+class RampingDSP : public nam::DSP
+{
+public:
+  RampingDSP() : DSP(1, 1, 48000.0) {}
+
+  int GetPrewarmSamples() override { return 5; }
+
+  void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames) override
+  {
+    for (int i = 0; i < num_frames; ++i)
+      output[0][i] = input[0][i] + ++frames_processed;
+  }
+
+  int frames_processed = 0;
+};
 
 class TemporaryNamFile
 {
@@ -186,6 +218,132 @@ void test_sequential_process_matches_manual_series()
 
   for (size_t i = 0; i < input.size(); ++i)
     assert(std::abs(actual[i] - expected[i]) < 1.0e-7);
+}
+
+void test_sequential_prewarm_skips_linear_processing()
+{
+  std::vector<std::unique_ptr<nam::DSP>> models;
+  auto first = std::make_unique<CountingLinear>(1, 1, 2, true, std::vector<float>{1.0f, 0.0f, 0.5f});
+  const auto* counter = first.get();
+  models.push_back(std::move(first));
+  models.push_back(std::make_unique<nam::Linear>(1, 1, 3, false, std::vector<float>{0.0f, 0.0f, 2.0f}));
+  nam::sequential::SequentialModel model(std::move(models), 48000.0);
+
+  model.Reset(48000.0, 16);
+  assert(counter->frames_processed == 0);
+
+  NAM_SAMPLE input = 0.0;
+  NAM_SAMPLE output = 0.0;
+  NAM_SAMPLE* input_ptr = &input;
+  NAM_SAMPLE* output_ptr = &output;
+  model.process(&input_ptr, &output_ptr, 1);
+  assert(output == 1.0);
+}
+
+void test_sequential_prewarm_propagates_multichannel_constants()
+{
+  std::vector<std::unique_ptr<nam::DSP>> inner;
+  inner.push_back(std::make_unique<nam::Linear>(2, 1, 1, true, std::vector<float>{1.0f, -2.0f, 0.25f}));
+  inner.push_back(std::make_unique<nam::Linear>(1, 2, 1, true, std::vector<float>{2.0f, -1.0f, 0.5f, 0.25f}));
+
+  std::vector<std::unique_ptr<nam::DSP>> outer;
+  outer.push_back(std::make_unique<nam::sequential::SequentialModel>(std::move(inner), 48000.0));
+  outer.push_back(std::make_unique<nam::Linear>(2, 2, 2, false, std::vector<float>{0.0f, 0.5f}));
+  nam::sequential::SequentialModel model(std::move(outer), 48000.0);
+  assert(model.ConstantInputGivesConstantOutput());
+  model.SetPrewarmOnReset(false);
+  model.Reset(48000.0, 16);
+
+  const NAM_SAMPLE input[] = {0.25, -0.5};
+  NAM_SAMPLE settled[2];
+  model.prewarm(input, settled);
+  assert(settled[0] == 1.75);
+  assert(settled[1] == -0.625);
+
+  NAM_SAMPLE silence = 0.0;
+  NAM_SAMPLE first_output[2];
+  NAM_SAMPLE* input_ptrs[] = {&silence, &silence};
+  NAM_SAMPLE* output_ptrs[] = {&first_output[0], &first_output[1]};
+  model.process(input_ptrs, output_ptrs, 1);
+  assert(first_output[0] == settled[0]);
+  assert(first_output[1] == settled[1]);
+}
+
+void test_sequential_prewarm_matches_full_chain_processing()
+{
+  const auto make_model = []() {
+    std::vector<std::unique_ptr<nam::DSP>> stages;
+    stages.push_back(std::make_unique<nam::Linear>(1, 1, 1, true, std::vector<float>{0.5f, 0.25f}));
+    std::vector<float> conv_weights{0.25f, 0.5f, 0.1f, 0.5f, 0.25f, 0.1f, 0.75f, -0.125f};
+    stages.push_back(std::make_unique<nam::convnet::ConvNet>(
+      1, 1, 1, std::vector<int>{5, 41}, false,
+      nam::activations::ActivationConfig::simple(nam::activations::ActivationType::ReLU), conv_weights));
+    stages.push_back(nam::get_dsp(std::filesystem::path("example_models/wavenet.nam")));
+    std::vector<float> ir(320);
+    ir.front() = 0.25f;
+    ir.back() = 0.5f;
+    stages.push_back(std::make_unique<nam::Linear>(1, 1, (int)ir.size(), false, ir, 48000.0,
+                                                    nam::LinearImplementation::FFT));
+    return nam::sequential::SequentialModel(std::move(stages), 48000.0);
+  };
+
+  auto model = make_model();
+  auto reference = make_model();
+  assert(model.ConstantInputGivesConstantOutput());
+  constexpr int block_size = 32;
+  model.SetPrewarmOnReset(false);
+  model.Reset(48000.0, block_size);
+  reference.SetPrewarmOnReset(false);
+  reference.Reset(48000.0, block_size);
+
+  // Changing the constant after processing audio must refresh any cached histories.
+  for (const NAM_SAMPLE constant : {NAM_SAMPLE(0.75), NAM_SAMPLE(-0.25), NAM_SAMPLE(0.75)})
+  {
+    NAM_SAMPLE settled;
+    NAM_SAMPLE expected_settled;
+    model.prewarm(&constant, &settled);
+    reference.DSP::prewarm(&constant, &expected_settled);
+    assert(std::abs(settled - expected_settled) < 1.0e-6);
+
+    auto input = make_input(block_size);
+    NAM_SAMPLE output[block_size];
+    NAM_SAMPLE expected[block_size];
+    NAM_SAMPLE* input_ptr = input.data();
+    NAM_SAMPLE* output_ptr = output;
+    NAM_SAMPLE* expected_ptr = expected;
+    for (int block = 0; block < 12; ++block)
+    {
+      model.process(&input_ptr, &output_ptr, block_size);
+      reference.process(&input_ptr, &expected_ptr, block_size);
+      for (int i = 0; i < block_size; ++i)
+        assert(std::abs(output[i] - expected[i]) < 1.0e-6);
+    }
+  }
+}
+
+void test_sequential_prewarm_falls_back_for_varying_output()
+{
+  std::vector<std::unique_ptr<nam::DSP>> models;
+  models.push_back(std::make_unique<nam::Linear>(1, 1, 1, true, std::vector<float>{1.0f, 0.5f}));
+  auto ramp = std::make_unique<RampingDSP>();
+  const auto* counter = ramp.get();
+  models.push_back(std::move(ramp));
+  models.push_back(std::make_unique<nam::Linear>(1, 1, 2, false, std::vector<float>{0.0f, 1.0f}));
+  nam::sequential::SequentialModel model(std::move(models), 48000.0);
+  assert(!model.ConstantInputGivesConstantOutput());
+  model.SetPrewarmOnReset(false);
+  model.Reset(48000.0, 4);
+
+  NAM_SAMPLE input = 0.25;
+  NAM_SAMPLE output = 0.0;
+  model.prewarm(&input, &output);
+  assert(counter->frames_processed == 8);
+  assert(output == 7.75);
+
+  NAM_SAMPLE* input_ptr = &input;
+  NAM_SAMPLE* output_ptr = &output;
+  model.process(&input_ptr, &output_ptr, 1);
+  assert(output == 8.75);
 }
 
 void test_sequential_process_is_realtime_safe_after_warmup()

@@ -148,10 +148,15 @@ void Conv1D::SetMaxBufferSize(const int maxBufferSize)
   _output.setZero();
 }
 
+void Conv1D::FillHistory(const Eigen::Ref<const Eigen::VectorXf>& sample)
+{
+  _input_buffer.FillWithSample(sample);
+}
+
 void Conv1D::PrewarmFromCache()
 {
   assert(HasCachedPrewarmState());
-  _input_buffer.FillWithSample(_cached_prewarm_state);
+  FillHistory(_cached_prewarm_state);
 }
 
 void Conv1D::CacheStateAsPrewarmed()

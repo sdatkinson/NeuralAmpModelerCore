@@ -105,7 +105,8 @@ int main()
   test_linear::test_channel_mapping_in_place();
   test_linear::test_prewarm_samples_tracks_receptive_field();
   test_linear::test_prewarm_before_reset();
-  test_linear::test_prewarm_clears_convolution_state();
+  test_linear::test_prewarm_sets_convolution_state();
+  test_linear::test_prewarm_constant_uses_resampled_weights();
   test_linear::test_arbitrary_sample_rate_capability();
   test_linear::test_sample_rate_known_values();
   test_linear::test_sample_rate_fractional_and_fft();
@@ -247,6 +248,7 @@ int main()
   test_wavenet::test_process_3in_2out_realtime_safe();
   test_wavenet::test_condition_processing::test_with_condition_dsp();
   test_wavenet::test_condition_processing::test_with_condition_dsp_multichannel();
+  test_wavenet::test_condition_processing::test_prewarm_linear_conditioner_separately();
 
   test_convnet::test_convnet_basic();
   test_convnet::test_convnet_batchnorm();
@@ -364,6 +366,10 @@ int main()
   test_sequential::test_sequential_loads_canonical_container_envelope();
   test_sequential::test_sequential_loads_from_file_path();
   test_sequential::test_sequential_process_matches_manual_series();
+  test_sequential::test_sequential_prewarm_skips_linear_processing();
+  test_sequential::test_sequential_prewarm_propagates_multichannel_constants();
+  test_sequential::test_sequential_prewarm_matches_full_chain_processing();
+  test_sequential::test_sequential_prewarm_falls_back_for_varying_output();
   test_sequential::test_sequential_process_is_realtime_safe_after_warmup();
   test_sequential::test_sequential_rejects_blocks_larger_than_reset_maximum();
   test_sequential::test_sequential_rejects_lowercase_architecture();

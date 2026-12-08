@@ -80,13 +80,21 @@ public:
   /// \brief Virtual destructor
   virtual ~DSP() = default;
 
-  /// \brief Prewarm the model to settle initial conditions
+  /// \brief Prewarm the model with silence to settle initial conditions
   ///
   /// This can be somewhat expensive, so should not be called during real-time audio processing.
   /// Important: don't expect the model to be outputting zeroes after this. Neural networks
   /// don't know that there's anything special about "zero", and forcing this gets rid of
   /// some possibilities (e.g. models that "are noisy").
   virtual void prewarm();
+
+  /// \brief Prewarm with a constant sample value per input channel outside real-time processing
+  /// \param constantInput NumInputChannels() samples, or nullptr for silence
+  /// \param constantOutput Optional NumOutputChannels() sample buffer for the final prewarm output
+  virtual void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr);
+
+  /// \brief Whether a constant input produces a constant output after prewarming
+  virtual bool ConstantInputGivesConstantOutput() const { return false; }
 
   /// \brief Process audio frames
   ///

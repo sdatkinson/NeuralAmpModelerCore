@@ -91,7 +91,7 @@ if(ENABLE_ASSERT_TEST)
 	target_compile_definitions(run_tests PRIVATE ADDASSERT)
 endif()
 
-source_group(NAM ${CMAKE_CURRENT_SOURCE_DIR} FILES ${NAM_SOURCES})
+source_group(NAM FILES ${NAM_SOURCES})
 
 target_compile_features(${TOOLS} PUBLIC cxx_std_20)
 

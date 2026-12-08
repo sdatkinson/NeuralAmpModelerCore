@@ -153,12 +153,13 @@ void test_prewarm_before_reset()
   }
 }
 
-void test_prewarm_clears_convolution_state()
+void test_prewarm_sets_convolution_state()
 {
   for (const auto implementation : {nam::LinearImplementation::Direct, nam::LinearImplementation::FFT})
     for (const auto shape : {std::pair<int, int>{1, 1}, {2, 2}, {1, 2}, {2, 1}})
     {
-      const int taps = implementation == nam::LinearImplementation::Direct ? 17 : 4097;
+      const int taps = implementation == nam::LinearImplementation::Direct ? 17 : 15003;
+      const int delays[] = {0, taps / 2, taps - 1};
       const int inputs = shape.first, outputs = shape.second;
       const int paths = std::max(inputs, outputs);
       const int kernels = inputs == outputs ? 1 : paths;
@@ -190,13 +191,37 @@ void test_prewarm_clears_convolution_state()
 
         const int process_calls = model.process_calls;
         nam::DSP& dsp = model;
+        std::vector<NAM_SAMPLE> constant(inputs);
+        for (int ch = 0; ch < inputs; ++ch)
+          constant[ch] = dirty_samples == 1733 ? 0.0 : 0.125 - 0.375 * ch;
+        std::vector<NAM_SAMPLE> settled(outputs);
         allocation_tracking::run_allocation_test_no_allocations(
-          nullptr, [&]() { dsp.prewarm(); }, nullptr, "Linear prewarm clears state without allocations");
+          nullptr, [&]() { dsp.prewarm(constant.data(), settled.data()); }, nullptr,
+          "Linear prewarm sets a constant history without allocations");
         assert(model.process_calls == process_calls);
         assert(model.GetPrewarmSamples() == taps);
 
-        // A new impulse must reproduce only the original coefficients and bias,
-        // with no old input history, queued FFT work, or overlap-add output.
+        // Compare the returned constant and the transition from that history to an impulse.
+        const auto expected_sample = [&](int channel, int frame) {
+          double expected = 0.0625 * (inputs == outputs ? 1 : channel + 1);
+          for (int path = 0; path < paths; ++path)
+          {
+            if ((outputs == 1 ? 0 : path) != channel)
+              continue;
+            const int input_channel = inputs == 1 ? 0 : path;
+            for (int delay : delays)
+            {
+              const double value = frame < delay ? constant[input_channel]
+                                   : frame == delay ? input_channel + 1.0
+                                                    : 0.0;
+              expected += value * weights[(kernels == 1 ? 0 : path) * taps + delay];
+            }
+          }
+          return expected;
+        };
+        for (int ch = 0; ch < outputs; ++ch)
+          assert_near(settled[ch], expected_sample(ch, -1), 1.0e-6);
+
         for (int ch = 0; ch < inputs; ++ch)
         {
           std::fill(input[ch].begin(), input[ch].end(), 0.0);
@@ -209,20 +234,32 @@ void test_prewarm_clears_convolution_state()
           model.process(input_ptrs.data(), output_ptrs.data(), count);
           for (int ch = 0; ch < outputs; ++ch)
             for (int i = 0; i < count; ++i)
-            {
-              double expected = 0.0625 * (inputs == outputs ? 1 : ch + 1);
-              for (int path = 0; path < paths; ++path)
-                if ((outputs == 1 ? 0 : path) == ch && offset + i < taps)
-                  expected += (inputs == 1 ? 1.0 : path + 1.0)
-                              * weights[(kernels == 1 ? 0 : path) * taps + offset + i];
-              assert_near(output[ch][i], expected, 1.0e-6);
-            }
+              assert_near(output[ch][i], expected_sample(ch, offset + i), 1.0e-6);
           for (auto& channel : input)
             channel[0] = 0.0;
           offset += count;
         }
       }
     }
+}
+
+void test_prewarm_constant_uses_resampled_weights()
+{
+  for (const auto implementation : {nam::LinearImplementation::Direct, nam::LinearImplementation::FFT})
+  {
+    const int taps = 263;
+    nam::Linear model(1, 1, taps, true, make_weights(taps, true), 48000.0, implementation);
+    const NAM_SAMPLE constant = 0.75;
+    for (const double rate : {24000.0, 96000.0, 48000.0})
+    {
+      model.Reset(rate, 64);
+      NAM_SAMPLE expected;
+      model.DSP::prewarm(&constant, &expected);
+      NAM_SAMPLE actual;
+      model.prewarm(&constant, &actual);
+      assert_near(actual, expected, 1.0e-6);
+    }
+  }
 }
 
 void test_direct_known_values()

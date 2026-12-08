@@ -599,6 +599,8 @@ nam::wavenet::WaveNet::WaveNet(const int in_channels,
 : DSP(in_channels, wave_net_output_channels(layer_array_params, with_head, head_params), expected_sample_rate)
 , _condition_dsp(std::move(condition_dsp))
 , _head_scale(head_scale)
+, _cached_prewarm_input(in_channels)
+, _cached_prewarm_output(NumOutputChannels())
 {
   // Assert that if there's a condition DSP, its input is compatible with what it'll get from this WaveNet:
   if (this->_condition_dsp != nullptr)
@@ -654,11 +656,11 @@ nam::wavenet::WaveNet::WaveNet(const int in_channels,
   this->set_weights_(weights);
 
   // Finally, figure out how much pre-warming is needed for this model.
-  mPrewarmSamples = this->_condition_dsp != nullptr ? this->_condition_dsp->GetPrewarmSamples() : 1;
   for (size_t i = 0; i < this->_layer_arrays.size(); i++)
-    mPrewarmSamples += this->_layer_arrays[i].get_receptive_field();
+    _stack_prewarm_samples += this->_layer_arrays[i].get_receptive_field();
   if (this->_post_stack_head != nullptr)
-    mPrewarmSamples += this->_post_stack_head->receptive_field() - 1;
+    _stack_prewarm_samples += this->_post_stack_head->receptive_field() - 1;
+  mPrewarmSamples = _stack_prewarm_samples + (_condition_dsp != nullptr ? _condition_dsp->GetPrewarmSamples() : 1);
 }
 
 void nam::wavenet::WaveNet::set_weights_(std::vector<float>& weights)
@@ -737,22 +739,97 @@ void nam::wavenet::WaveNet::SetPrewarmOnReset(const bool prewarmOnReset)
     this->_condition_dsp->SetPrewarmOnReset(prewarmOnReset);
 }
 
-void nam::wavenet::WaveNet::prewarm()
+bool nam::wavenet::WaveNet::ConstantInputGivesConstantOutput() const
 {
-  if (HasCachedPrewarmState())
+  return _condition_dsp == nullptr || _condition_dsp->ConstantInputGivesConstantOutput();
+}
+
+void nam::wavenet::WaveNet::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  if (_condition_dsp != nullptr)
   {
-    PrewarmFromCache();
+    if (_condition_dsp->ConstantInputGivesConstantOutput())
+    {
+      if (GetMaxBufferSize() == 0)
+        SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+      // Warm the conditioner separately so the stack only has to run for its own receptive field.
+      std::vector<NAM_SAMPLE> sample(NumInputChannels(), 0.0);
+      if (constantInput != nullptr)
+        std::copy_n(constantInput, NumInputChannels(), sample.begin());
+      std::vector<NAM_SAMPLE*> input_ptrs(sample.size());
+      for (size_t ch = 0; ch < sample.size(); ++ch)
+        input_ptrs[ch] = &sample[ch];
+      _set_condition_array(input_ptrs.data(), 1);
+      sample.resize(_condition_input.rows());
+      for (size_t ch = 0; ch < sample.size(); ++ch)
+        sample[ch] = _condition_input(ch, 0);
+      _condition_dsp->prewarm(sample.data());
+      PrewarmStack(constantInput, constantOutput);
+    }
+    else
+      DSP::prewarm(constantInput, constantOutput);
     return;
   }
 
-  DSP::prewarm();
-  CacheStateAsPrewarmed();
+  if (GetMaxBufferSize() == 0)
+    SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+  const bool input_matches = constantInput == nullptr
+                               ? std::all_of(_cached_prewarm_input.begin(), _cached_prewarm_input.end(),
+                                             [](NAM_SAMPLE x) { return x == 0; })
+                               : std::equal(_cached_prewarm_input.begin(), _cached_prewarm_input.end(), constantInput);
+  if (input_matches && HasCachedPrewarmState())
+    PrewarmFromCache();
+  else
+  {
+    DSP::prewarm(constantInput, _cached_prewarm_output.data());
+    if (constantInput == nullptr)
+      std::fill(_cached_prewarm_input.begin(), _cached_prewarm_input.end(), (NAM_SAMPLE)0.0);
+    else
+      std::copy_n(constantInput, NumInputChannels(), _cached_prewarm_input.begin());
+    CacheStateAsPrewarmed();
+  }
+
+  if (constantOutput != nullptr)
+    std::copy(_cached_prewarm_output.begin(), _cached_prewarm_output.end(), constantOutput);
+}
+
+void nam::wavenet::WaveNet::PrewarmStack(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  int remaining = std::max(_stack_prewarm_samples, 0);
+  if (remaining == 0 && constantOutput == nullptr)
+    return;
+
+  const int frames = remaining == 0 ? 1 : std::max(GetMaxBufferSize(), 1);
+  const int inputs = NumInputChannels();
+  const int outputs = NumOutputChannels();
+  std::vector<std::vector<NAM_SAMPLE>> input_buffers(inputs), output_buffers(outputs);
+  std::vector<NAM_SAMPLE*> input_ptrs(inputs), output_ptrs(outputs);
+  for (int ch = 0; ch < inputs; ++ch)
+  {
+    input_buffers[ch].resize(frames, constantInput == nullptr ? 0.0 : constantInput[ch]);
+    input_ptrs[ch] = input_buffers[ch].data();
+  }
+  for (int ch = 0; ch < outputs; ++ch)
+  {
+    output_buffers[ch].resize(frames);
+    output_ptrs[ch] = output_buffers[ch].data();
+  }
+
+  do
+  {
+    process(input_ptrs.data(), output_ptrs.data(), frames);
+    remaining -= frames;
+  } while (remaining > 0);
+
+  if (constantOutput != nullptr)
+    for (int ch = 0; ch < outputs; ++ch)
+      constantOutput[ch] = output_buffers[ch].back();
 }
 
 bool nam::wavenet::WaveNet::HasCachedPrewarmState() const
 {
-  if (_condition_dsp != nullptr)
-    return false;
   if (!std::all_of(_layer_arrays.begin(), _layer_arrays.end(),
                    [](const detail::LayerArray& layer_array) { return layer_array.HasCachedPrewarmState(); }))
     return false;
@@ -769,8 +846,6 @@ void nam::wavenet::WaveNet::PrewarmFromCache()
 
 void nam::wavenet::WaveNet::CacheStateAsPrewarmed()
 {
-  if (_condition_dsp != nullptr)
-    return;
   for (auto& layer_array : _layer_arrays)
     layer_array.CacheStateAsPrewarmed();
   if (_post_stack_head != nullptr)

@@ -61,6 +61,12 @@ void ContainerModel::prewarm()
   _submodels[active_index].model->prewarm();
 }
 
+void ContainerModel::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  const size_t active_index = _active_index.load(std::memory_order_acquire);
+  _submodels[active_index].model->prewarm(constantInput, constantOutput);
+}
+
 void ContainerModel::SetPrewarmOnReset(const bool prewarmOnReset)
 {
   DSP::SetPrewarmOnReset(prewarmOnReset);

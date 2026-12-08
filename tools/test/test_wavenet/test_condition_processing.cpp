@@ -9,6 +9,7 @@
 
 #include "NAM/wavenet/model.h"
 #include "NAM/dsp.h"
+#include "NAM/linear.h"
 
 namespace test_wavenet
 {
@@ -44,7 +45,7 @@ static nam::wavenet::LayerArrayParams make_layer_array_params(
 
 // Helper function to create a simple WaveNet with specified input and output channels
 std::unique_ptr<nam::wavenet::WaveNet> create_simple_wavenet(
-  const int in_channels, const int out_channels, std::unique_ptr<nam::wavenet::WaveNet> condition_dsp = nullptr)
+  const int in_channels, const int out_channels, std::unique_ptr<nam::DSP> condition_dsp = nullptr)
 {
   const float head_scale = 1.0f;
   // Create a simple single-layer configuration
@@ -217,6 +218,60 @@ void test_with_condition_dsp_multichannel()
     assert(std::isfinite(output1[i]));
     assert(std::isfinite(output2[i]));
     assert(std::isfinite(output3[i]));
+  }
+}
+
+void test_prewarm_linear_conditioner_separately()
+{
+  class CountingLinear : public nam::Linear
+  {
+  public:
+    using Linear::Linear;
+
+    void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int frames) override
+    {
+      frames_processed += frames;
+      Linear::process(input, output, frames);
+    }
+
+    int frames_processed = 0;
+  };
+
+  constexpr int taps = 521;
+  constexpr int block = 17;
+  std::vector<float> weights(taps, 0.0f);
+  weights.front() = 0.25f;
+  weights.back() = 0.5f;
+  auto conditioner = std::make_unique<CountingLinear>(1, 1, taps, false, weights, 48000.0,
+                                                       nam::LinearImplementation::FFT);
+  const auto* count = conditioner.get();
+  auto model = create_simple_wavenet(1, 1, std::move(conditioner));
+  auto reference = create_simple_wavenet(
+    1, 1, std::make_unique<nam::Linear>(1, 1, taps, false, weights, 48000.0, nam::LinearImplementation::FFT));
+  model->SetPrewarmOnReset(false);
+  reference->SetPrewarmOnReset(false);
+  model->Reset(48000.0, block);
+  reference->Reset(48000.0, block);
+
+  const NAM_SAMPLE constant = 0.375;
+  NAM_SAMPLE settled, expected_settled;
+  model->prewarm(&constant, &settled);
+  reference->DSP::prewarm(&constant, &expected_settled);
+  assert(count->frames_processed <= block);
+  assert(std::abs(settled - expected_settled) < 1.0e-6);
+
+  NAM_SAMPLE input[block], output[block], expected[block];
+  NAM_SAMPLE* input_ptr = input;
+  NAM_SAMPLE* output_ptr = output;
+  NAM_SAMPLE* expected_ptr = expected;
+  for (int offset = 0; offset < taps + block; offset += block)
+  {
+    for (int i = 0; i < block; ++i)
+      input[i] = (NAM_SAMPLE)(0.25 * std::sin(0.13 * (offset + i)));
+    model->process(&input_ptr, &output_ptr, block);
+    reference->process(&input_ptr, &expected_ptr, block);
+    for (int i = 0; i < block; ++i)
+      assert(std::abs(output[i] - expected[i]) < 1.0e-6);
   }
 }
 

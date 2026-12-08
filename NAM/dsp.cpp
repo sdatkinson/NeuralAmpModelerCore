@@ -66,15 +66,20 @@ nam::DSP::DSP(const int in_channels, const int out_channels, const double expect
 
 void nam::DSP::prewarm()
 {
+  prewarm(nullptr);
+}
+
+void nam::DSP::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
   if (mMaxBufferSize == 0)
   {
     SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
   }
-  const int prewarmSamples = GetPrewarmSamples();
-  if (prewarmSamples == 0)
+  int samplesRemaining = std::max(GetPrewarmSamples(), 0);
+  if (samplesRemaining == 0 && constantOutput == nullptr)
     return;
 
-  const size_t bufferSize = std::max(mMaxBufferSize, 1);
+  const int bufferSize = samplesRemaining == 0 ? 1 : std::max(mMaxBufferSize, 1);
   // Allocate buffers for all channels
   std::vector<std::vector<NAM_SAMPLE>> inputBuffers(mInChannels);
   std::vector<std::vector<NAM_SAMPLE>> outputBuffers(mOutChannels);
@@ -83,7 +88,7 @@ void nam::DSP::prewarm()
 
   for (int ch = 0; ch < mInChannels; ch++)
   {
-    inputBuffers[ch].resize(bufferSize, (NAM_SAMPLE)0.0);
+    inputBuffers[ch].resize(bufferSize, constantInput == nullptr ? (NAM_SAMPLE)0.0 : constantInput[ch]);
     inputPtrs[ch] = inputBuffers[ch].data();
   }
   for (int ch = 0; ch < mOutChannels; ch++)
@@ -92,12 +97,15 @@ void nam::DSP::prewarm()
     outputPtrs[ch] = outputBuffers[ch].data();
   }
 
-  int samplesProcessed = 0;
-  while (samplesProcessed < prewarmSamples)
+  do
   {
     this->process(inputPtrs.data(), outputPtrs.data(), bufferSize);
-    samplesProcessed += bufferSize;
-  }
+    samplesRemaining -= bufferSize;
+  } while (samplesRemaining > 0);
+
+  if (constantOutput != nullptr)
+    for (int ch = 0; ch < mOutChannels; ch++)
+      constantOutput[ch] = outputBuffers[ch].back();
 }
 
 void nam::DSP::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)

@@ -202,6 +202,30 @@ nam::convnet::ConvNet::ConvNet(const int in_channels, const int out_channels, co
     mPrewarmSamples += dilations[i];
 }
 
+void nam::convnet::ConvNet::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
+{
+  if (GetMaxBufferSize() == 0)
+    SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+  Eigen::MatrixXf input(NumInputChannels(), 1);
+  for (int ch = 0; ch < NumInputChannels(); ++ch)
+    input(ch, 0) = constantInput == nullptr ? 0.0f : (float)constantInput[ch];
+
+  for (auto& block : _blocks)
+  {
+    block.conv.FillHistory(input.col(0));
+    block.Process(input, 1);
+    input = block.GetOutput(1);
+  }
+
+  if (constantOutput != nullptr)
+  {
+    _head.process_(input, _head_output, 0, 1);
+    for (int ch = 0; ch < NumOutputChannels(); ++ch)
+      constantOutput[ch] = _head_output(ch, 0);
+  }
+}
+
 
 void nam::convnet::ConvNet::process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames)
 

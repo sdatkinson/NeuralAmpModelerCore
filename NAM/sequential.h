@@ -24,7 +24,9 @@ public:
   SequentialModel(std::vector<std::unique_ptr<DSP>> models, double expected_sample_rate);
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
-  void prewarm() override;
+  using DSP::prewarm;
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
+  bool ConstantInputGivesConstantOutput() const override;
   void Reset(double sampleRate, int maxBufferSize) override;
   void SetPrewarmOnReset(bool prewarmOnReset) override;
   int GetPrewarmSamples() override;

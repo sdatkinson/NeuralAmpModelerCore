@@ -66,7 +66,9 @@ public:
   ~A2FastModel() override = default;
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, int num_frames) override;
-  void prewarm() override;
+  using DSP::prewarm;
+  void prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput = nullptr) override;
+  bool ConstantInputGivesConstantOutput() const override { return true; }
   int GetPrewarmSamples() override { return _prewarm_samples; }
 
 protected:
@@ -145,9 +147,10 @@ private:
 
   int _prewarm_samples = 0;
   bool _has_cached_prewarm_state = false;
+  NAM_SAMPLE _cached_prewarm_input = 0.0;
+  NAM_SAMPLE _cached_prewarm_output = 0.0;
 
   void _load_weights(std::vector<float>& weights);
-  bool HasCachedPrewarmState() const { return _has_cached_prewarm_state; }
   void PrewarmFromCache();
   void CacheStateAsPrewarmed();
   void _ring_write(Layer& L, int num_frames);
@@ -339,21 +342,28 @@ void A2FastModel<Channels>::SetMaxBufferSize(int maxBufferSize)
 // -----------------------------------------------------------------------------
 // Prewarm-state cache
 //
-// Processing silence for a full receptive field leaves every convolution
+// Processing a constant for a full receptive field leaves every convolution
 // history constant in time. Keep one Channels-wide column from each layer and
 // the head so later prewarms can rebuild the complete histories directly.
 // -----------------------------------------------------------------------------
 template <int Channels>
-void A2FastModel<Channels>::prewarm()
+void A2FastModel<Channels>::prewarm(const NAM_SAMPLE* constantInput, NAM_SAMPLE* constantOutput)
 {
-  if (HasCachedPrewarmState())
-  {
+  if (GetMaxBufferSize() == 0)
+    SetMaxBufferSize(NAM_DEFAULT_MAX_BUFFER_SIZE);
+
+  const NAM_SAMPLE input = constantInput == nullptr ? 0.0 : constantInput[0];
+  if (_has_cached_prewarm_state && input == _cached_prewarm_input)
     PrewarmFromCache();
-    return;
+  else
+  {
+    DSP::prewarm(&input, &_cached_prewarm_output);
+    CacheStateAsPrewarmed();
+    _cached_prewarm_input = input;
   }
 
-  DSP::prewarm();
-  CacheStateAsPrewarmed();
+  if (constantOutput != nullptr)
+    constantOutput[0] = _cached_prewarm_output;
 }
 
 template <int Channels>

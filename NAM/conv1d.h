@@ -117,6 +117,9 @@ public:
   /// \return true if bias is present, false otherwise
   bool has_bias() const { return this->_bias.size() > 0; };
 
+  /// \brief Fill the convolution history with one constant sample per input channel
+  void FillHistory(const Eigen::Ref<const Eigen::VectorXf>& sample);
+
   /// \brief Check whether a steady-state prewarm sample has been cached
   bool HasCachedPrewarmState() const { return _has_cached_prewarm_state; }
 
