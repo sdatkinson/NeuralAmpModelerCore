@@ -420,6 +420,8 @@ int main()
   test_a2_fast::test_cached_prewarm_full();
   test_a2_fast::test_process_realtime_safe_lite();
   test_a2_fast::test_process_realtime_safe_full();
+  test_a2_fast::test_factory_lite();
+  test_a2_fast::test_factory_full();
 #endif
 
   std::cout << "Success!" << std::endl;

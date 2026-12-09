@@ -17,6 +17,7 @@
   #include <cstring>
   #include <iterator>
   #include <memory>
+  #include <mutex>
   #include <sstream>
   #include <stdexcept>
   #include <string>
@@ -774,6 +775,28 @@ void A2FastModel<Channels>::process(NAM_SAMPLE** input, NAM_SAMPLE** output, int
 }
 
 // -----------------------------------------------------------------------------
+// The implementation registered with set_factory(), if any. Read once per
+// model created and written rarely, so one lock is enough.
+// -----------------------------------------------------------------------------
+std::mutex& factory_mutex()
+{
+  static std::mutex mutex;
+  return mutex;
+}
+
+Factory& factory_slot()
+{
+  static Factory factory;
+  return factory;
+}
+
+Factory registered_factory()
+{
+  const std::lock_guard<std::mutex> lock(factory_mutex());
+  return factory_slot();
+}
+
+// -----------------------------------------------------------------------------
 // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
 // -----------------------------------------------------------------------------
 struct A2FastConfig : public ModelConfig
@@ -782,6 +805,9 @@ struct A2FastConfig : public ModelConfig
 
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
   {
+    if (const Factory factory = registered_factory())
+      if (auto dsp = factory(channels, weights, sampleRate))
+        return dsp;
     if (channels == 3)
       return std::make_unique<A2FastModel<3>>(std::move(weights), sampleRate);
     if (channels == 8)
@@ -1002,6 +1028,13 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
   auto out = std::make_unique<A2FastConfig>();
   out->channels = ch;
   return out;
+}
+
+Factory set_factory(Factory factory)
+{
+  const std::lock_guard<std::mutex> lock(factory_mutex());
+  std::swap(factory, factory_slot());
+  return factory;
 }
 
 } // namespace a2_fast

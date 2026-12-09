@@ -476,6 +476,69 @@ void test_process_realtime_safe_full()
   test_process_realtime_safe(8);
 }
 
+// A registered factory builds the A2 models loaded through the dispatcher, is
+// handed the model's channel count and weights, and can decline.
+void test_factory(int channels)
+{
+  // Stands in for an implementation that lives outside this library.
+  struct OtherImplementation : public nam::DSP
+  {
+    OtherImplementation(double sampleRate)
+    : nam::DSP(1, 1, sampleRate)
+    {
+    }
+  };
+
+  const auto cfg = build_a2_config(channels);
+  const auto weights = make_deterministic_weights(a2_weight_count(channels), /*seed=*/0xFAC7u + channels);
+  const auto create = [&]() {
+    std::vector<float> w = weights;
+    return nam::wavenet::create_config(cfg, 48000.0)->create(std::move(w), 48000.0);
+  };
+
+  int calls = 0;
+  bool decline = false;
+  const auto previous =
+    nam::wavenet::a2_fast::set_factory([&](int ch, std::vector<float> w, double sampleRate) -> std::unique_ptr<nam::DSP> {
+      calls++;
+      assert(ch == channels);
+      assert(w == weights);
+      assert(sampleRate == 48000.0);
+      if (decline)
+        return nullptr;
+      return std::make_unique<OtherImplementation>(sampleRate);
+    });
+  assert(!previous);
+
+  auto other = create();
+  assert(calls == 1);
+  assert(dynamic_cast<OtherImplementation*>(other.get()) != nullptr);
+
+  // Declining leaves the model to this library, weights intact.
+  decline = true;
+  auto declined = create();
+  assert(calls == 2);
+  assert(dynamic_cast<OtherImplementation*>(declined.get()) == nullptr);
+
+  // Unregistering goes back to this library's implementation, which the
+  // declined model must match.
+  assert(nam::wavenet::a2_fast::set_factory(nullptr));
+  auto builtin = create();
+  assert(calls == 2);
+  const auto input = make_test_input(1024, 48000.0);
+  assert(run_dsp(*builtin, input, 64) == run_dsp(*declined, input, 64));
+}
+
+void test_factory_lite()
+{
+  test_factory(3);
+}
+
+void test_factory_full()
+{
+  test_factory(8);
+}
+
 } // namespace test_a2_fast
 
 #endif // NAM_ENABLE_A2_FAST

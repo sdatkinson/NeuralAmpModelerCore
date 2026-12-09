@@ -15,7 +15,11 @@
 #if defined(NAM_ENABLE_A2_FAST)
 
   #include <array>
+  #include <functional>
   #include <memory>
+  #include <vector>
+
+  #include "../dsp.h"
 
   #include "../model_config.h"
   #include "json.hpp"
@@ -51,6 +55,26 @@ bool is_a2_shape(const nlohmann::json& config, int* channels);
 /// \brief Build a ModelConfig that instantiates the A2 fast path.
 /// \pre is_a2_shape(config, ...) returned true.
 std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config, double sampleRate);
+
+/// \brief Builds the DSP for an A2 model
+///
+/// \param channels 3 for A2-Lite, 8 for A2-Full
+/// \param weights The model's weights, in the order a .nam file holds them
+/// \param sampleRate The sample rate the model expects
+/// \return The model, or nullptr to leave it to the implementation in this library
+using Factory = std::function<std::unique_ptr<DSP>(int channels, std::vector<float> weights, double sampleRate)>;
+
+/// \brief Build the A2 models loaded from now on with another implementation
+///
+/// The implementation can live anywhere: an application or another library registers it once, before loading
+/// models, and every A2 model this library then creates, whichever file or container it comes from, is built by it.
+/// The detection of the A2 shape and the parsing of the file stay here.
+///
+/// \param factory The implementation, or nullptr to go back to the one in this library
+/// \return The factory this one replaces (empty if it was this library's)
+///
+/// May be called from any thread. Models that already exist are not affected.
+Factory set_factory(Factory factory);
 
 } // namespace a2_fast
 } // namespace wavenet
