@@ -8,7 +8,7 @@
     #define NAM_A2_RING_MODE 1
   #endif
 
-  #include "a2_fast.h"
+  #include "model.h"
 
   #include <algorithm>
   #include <array>
@@ -26,7 +26,7 @@
 
   #include <Eigen/Dense>
 
-  #include "../dsp.h"
+  #include "../../dsp.h"
 
 namespace nam
 {

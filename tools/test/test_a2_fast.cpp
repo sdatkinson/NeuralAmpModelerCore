@@ -20,7 +20,7 @@
   #include "json.hpp"
 
   #include "NAM/dsp.h"
-  #include "NAM/wavenet/a2_fast.h"
+  #include "NAM/standard/a2/model.h"
   #include "NAM/wavenet/model.h"
 
   #include "allocation_tracking.h"

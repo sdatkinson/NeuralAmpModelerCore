@@ -19,9 +19,9 @@
   #include <memory>
   #include <vector>
 
-  #include "../dsp.h"
+  #include "../../dsp.h"
 
-  #include "../model_config.h"
+  #include "../../model_config.h"
   #include "json.hpp"
 
 namespace nam
