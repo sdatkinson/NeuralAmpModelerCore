@@ -1,7 +1,7 @@
 // Side-by-side benchmark for the A2 fast-path WaveNet vs the generic WaveNet.
 //
 // Loads a .nam file once, constructs two DSPs from the same config + weights:
-//   - fast: via a2_fast::create_a2_fast_config (explicit A2 factory)
+//   - fast: via a2::create_a2_fast_config (explicit A2 factory)
 //   - generic: via wavenet::parse_config_json (bypassing the dispatcher's A2 shortcut)
 // Runs both over the same audio, reports median wall time + real-time factor.
 //
@@ -223,14 +223,14 @@ void time_iteration_per_block(nam::DSP& dsp, std::vector<double>& input, std::ve
 void bench_model(const LoadedModel& m, const Options& o)
 {
   int channels = 0;
-  if (!nam::wavenet::a2_fast::is_a2_shape(m.config, &channels))
+  if (!nam::a2::is_a2_shape(m.config, &channels))
   {
     std::cerr << "[skip] " << m.path << ": not an A2-shaped WaveNet\n";
     return;
   }
 
   // Build fast path.
-  auto fast_cfg = nam::wavenet::a2_fast::create_a2_fast_config(m.config, m.sample_rate);
+  auto fast_cfg = nam::a2::create_a2_fast_config(m.config, m.sample_rate);
   std::vector<float> w_fast = m.weights;
   auto fast_dsp = fast_cfg->create(std::move(w_fast), m.sample_rate);
 

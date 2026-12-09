@@ -26,9 +26,7 @@
 
 namespace nam
 {
-namespace wavenet
-{
-namespace a2_fast
+namespace a2
 {
 
 /// \brief Number of layers in an A2 layer array.
@@ -76,8 +74,7 @@ using Factory = std::function<std::unique_ptr<DSP>(int channels, std::vector<flo
 /// May be called from any thread. Models that already exist are not affected.
 Factory set_factory(Factory factory);
 
-} // namespace a2_fast
-} // namespace wavenet
+} // namespace a2
 } // namespace nam
 
 #endif // NAM_ENABLE_A2_FAST

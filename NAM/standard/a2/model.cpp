@@ -30,9 +30,7 @@
 
 namespace nam
 {
-namespace wavenet
-{
-namespace a2_fast
+namespace a2
 {
 
 namespace
@@ -1037,8 +1035,7 @@ Factory set_factory(Factory factory)
   return factory;
 }
 
-} // namespace a2_fast
-} // namespace wavenet
+} // namespace a2
 } // namespace nam
 
 #endif // NAM_ENABLE_A2_FAST

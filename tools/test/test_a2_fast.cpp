@@ -40,19 +40,19 @@ nlohmann::json build_a2_config(int channels)
   json activation = json::array();
   json gating_mode = json::array();
   json secondary = json::array();
-  for (int i = 0; i < nam::wavenet::a2_fast::kNumLayers; i++)
+  for (int i = 0; i < nam::a2::kNumLayers; i++)
   {
-    activation.push_back({{"type", "LeakyReLU"}, {"negative_slope", nam::wavenet::a2_fast::kLeakySlope}});
+    activation.push_back({{"type", "LeakyReLU"}, {"negative_slope", nam::a2::kLeakySlope}});
     gating_mode.push_back("none");
     secondary.push_back(nullptr);
   }
 
   json kernel_sizes = json::array();
   json dilations = json::array();
-  for (int i = 0; i < nam::wavenet::a2_fast::kNumLayers; i++)
+  for (int i = 0; i < nam::a2::kNumLayers; i++)
   {
-    kernel_sizes.push_back(nam::wavenet::a2_fast::kKernelSizes[i]);
-    dilations.push_back(nam::wavenet::a2_fast::kDilations[i]);
+    kernel_sizes.push_back(nam::a2::kKernelSizes[i]);
+    dilations.push_back(nam::a2::kDilations[i]);
   }
 
   json film_inactive = {{"active", false}, {"shift", true}, {"groups", 1}};
@@ -67,7 +67,7 @@ nlohmann::json build_a2_config(int channels)
   layer["activation"] = activation;
   layer["gating_mode"] = gating_mode;
   layer["secondary_activation"] = secondary;
-  layer["head"] = {{"out_channels", 1}, {"kernel_size", nam::wavenet::a2_fast::kHeadKernelSize}, {"bias", true}};
+  layer["head"] = {{"out_channels", 1}, {"kernel_size", nam::a2::kHeadKernelSize}, {"bias", true}};
   layer["head1x1"] = {{"active", false}, {"out_channels", 1}, {"groups", 1}};
   layer["layer1x1"] = {{"active", true}, {"groups", 1}};
   layer["conv_pre_film"] = film_inactive;
@@ -94,14 +94,14 @@ int a2_weight_count(int channels)
 {
   const int bn = channels;
   int total = /*rechannel*/ channels;
-  for (int i = 0; i < nam::wavenet::a2_fast::kNumLayers; i++)
+  for (int i = 0; i < nam::a2::kNumLayers; i++)
   {
-    const int K = nam::wavenet::a2_fast::kKernelSizes[i];
+    const int K = nam::a2::kKernelSizes[i];
     total += bn * channels * K + bn; // conv1d weights + bias
     total += bn; // input mixin (no bias)
     total += channels * bn + channels; // layer1x1 + bias
   }
-  total += channels * nam::wavenet::a2_fast::kHeadKernelSize + 1; // head rechannel + bias
+  total += channels * nam::a2::kHeadKernelSize + 1; // head rechannel + bias
   total += 1; // trailing head_scale (read by WaveNet::set_weights_)
   return total;
 }
@@ -196,7 +196,7 @@ void test_detector_matches_lite()
 {
   auto cfg = build_a2_config(3);
   int ch = 0;
-  assert(nam::wavenet::a2_fast::is_a2_shape(cfg, &ch));
+  assert(nam::a2::is_a2_shape(cfg, &ch));
   assert(ch == 3);
 }
 
@@ -204,7 +204,7 @@ void test_detector_matches_full()
 {
   auto cfg = build_a2_config(8);
   int ch = 0;
-  assert(nam::wavenet::a2_fast::is_a2_shape(cfg, &ch));
+  assert(nam::a2::is_a2_shape(cfg, &ch));
   assert(ch == 8);
 }
 
@@ -213,7 +213,7 @@ void test_detector_accepts_nonstandard_head_scale()
   auto cfg = build_a2_config(8);
   cfg["head_scale"] = 0.0042f;
   int ch = 0;
-  assert(nam::wavenet::a2_fast::is_a2_shape(cfg, &ch));
+  assert(nam::a2::is_a2_shape(cfg, &ch));
   assert(ch == 8);
 }
 
@@ -222,28 +222,28 @@ void test_detector_rejects_wrong_channels()
   auto cfg = build_a2_config(3);
   cfg["layers"][0]["channels"] = 4;
   cfg["layers"][0]["bottleneck"] = 4;
-  assert(!nam::wavenet::a2_fast::is_a2_shape(cfg, nullptr));
+  assert(!nam::a2::is_a2_shape(cfg, nullptr));
 }
 
 void test_detector_rejects_wrong_kernel_sizes()
 {
   auto cfg = build_a2_config(8);
   cfg["layers"][0]["kernel_sizes"][0] = 7; // tweak first entry
-  assert(!nam::wavenet::a2_fast::is_a2_shape(cfg, nullptr));
+  assert(!nam::a2::is_a2_shape(cfg, nullptr));
 }
 
 void test_detector_rejects_wrong_activation()
 {
   auto cfg = build_a2_config(8);
   cfg["layers"][0]["activation"][0] = {{"type", "Tanh"}};
-  assert(!nam::wavenet::a2_fast::is_a2_shape(cfg, nullptr));
+  assert(!nam::a2::is_a2_shape(cfg, nullptr));
 }
 
 void test_detector_rejects_gating()
 {
   auto cfg = build_a2_config(3);
   cfg["layers"][0]["gating_mode"][0] = "gated";
-  assert(!nam::wavenet::a2_fast::is_a2_shape(cfg, nullptr));
+  assert(!nam::a2::is_a2_shape(cfg, nullptr));
 }
 
 // A condition DSP routes the conditioning signal through a nested model; the fast
@@ -257,7 +257,7 @@ void test_detector_rejects_condition_dsp()
                           {"architecture", "Linear"},
                           {"config", nlohmann::json::object()},
                           {"weights", nlohmann::json::array()}};
-  assert(!nam::wavenet::a2_fast::is_a2_shape(cfg, nullptr));
+  assert(!nam::a2::is_a2_shape(cfg, nullptr));
 }
 
 // Legacy boolean `gated` (pre-gating_mode schema) maps to GATED layers in the
@@ -266,7 +266,7 @@ void test_detector_rejects_legacy_gated()
 {
   auto cfg = build_a2_config(3);
   cfg["layers"][0]["gated"] = true;
-  assert(!nam::wavenet::a2_fast::is_a2_shape(cfg, nullptr));
+  assert(!nam::a2::is_a2_shape(cfg, nullptr));
 }
 
 void test_matches_generic(int channels)
@@ -276,7 +276,7 @@ void test_matches_generic(int channels)
   const auto weights = make_deterministic_weights(weight_count, /*seed=*/0xA2FA500u + channels);
 
   // Fast path: build through the explicit A2 factory.
-  auto fast_cfg = nam::wavenet::a2_fast::create_a2_fast_config(cfg, 48000.0);
+  auto fast_cfg = nam::a2::create_a2_fast_config(cfg, 48000.0);
   std::vector<float> w_fast = weights;
   auto fast_dsp = fast_cfg->create(std::move(w_fast), 48000.0);
 
@@ -320,7 +320,7 @@ void test_prewarm_matches_generic(int channels)
   const int weight_count = a2_weight_count(channels);
   const auto weights = make_deterministic_weights(weight_count, /*seed=*/0xA2FA500u + channels);
 
-  auto fast_cfg = nam::wavenet::a2_fast::create_a2_fast_config(cfg, 48000.0);
+  auto fast_cfg = nam::a2::create_a2_fast_config(cfg, 48000.0);
   std::vector<float> w_fast = weights;
   auto fast_dsp = fast_cfg->create(std::move(w_fast), 48000.0);
 
@@ -390,7 +390,7 @@ void test_cached_prewarm(int channels)
   const auto cfg = build_a2_config(channels);
   const auto weights = make_deterministic_weights(a2_weight_count(channels), /*seed=*/0xA2CA000u + channels);
 
-  auto fast_cfg = nam::wavenet::a2_fast::create_a2_fast_config(cfg, 48000.0);
+  auto fast_cfg = nam::a2::create_a2_fast_config(cfg, 48000.0);
   std::vector<float> w_fast = weights;
   auto fast_dsp = fast_cfg->create(std::move(w_fast), 48000.0);
   test_cached_prewarm_dsp(*fast_dsp, channels, "A2FastModel");
@@ -422,7 +422,7 @@ void test_process_realtime_safe(int channels)
   const int weight_count = a2_weight_count(channels);
   const auto weights = make_deterministic_weights(weight_count, /*seed=*/0xA2FA500u + channels);
 
-  auto fast_cfg = nam::wavenet::a2_fast::create_a2_fast_config(cfg, 48000.0);
+  auto fast_cfg = nam::a2::create_a2_fast_config(cfg, 48000.0);
   std::vector<float> w_fast = weights;
   auto fast_dsp = fast_cfg->create(std::move(w_fast), 48000.0);
 
@@ -499,7 +499,7 @@ void test_factory(int channels)
   int calls = 0;
   bool decline = false;
   const auto previous =
-    nam::wavenet::a2_fast::set_factory([&](int ch, std::vector<float> w, double sampleRate) -> std::unique_ptr<nam::DSP> {
+    nam::a2::set_factory([&](int ch, std::vector<float> w, double sampleRate) -> std::unique_ptr<nam::DSP> {
       calls++;
       assert(ch == channels);
       assert(w == weights);
@@ -522,7 +522,7 @@ void test_factory(int channels)
 
   // Unregistering goes back to this library's implementation, which the
   // declined model must match.
-  assert(nam::wavenet::a2_fast::set_factory(nullptr));
+  assert(nam::a2::set_factory(nullptr));
   auto builtin = create();
   assert(calls == 2);
   const auto input = make_test_input(1024, 48000.0);
