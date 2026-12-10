@@ -426,14 +426,22 @@ void test_process_realtime_safe(int channels)
   std::vector<float> w_fast = weights;
   auto fast_dsp = fast_cfg->create(std::move(w_fast), 48000.0);
 
-  // Exercise several block sizes all within a single pre-sized state so the
-  // internal "num_frames > max_buffer_size" guard in process() never fires
-  // (which would legitimately reallocate).
   const int max_buffer = 256;
-  fast_dsp->Reset(48000.0, max_buffer);
+  const std::string reset_test = "A2FastModel<" + std::to_string(channels) + ">::Reset";
+  allocation_tracking::run_allocation_test_no_allocations(
+    nullptr, [&]() { fast_dsp->Reset(48000.0, max_buffer); }, nullptr, reset_test.c_str());
 
-  const int total = 4 * max_buffer;
+  const int total = 4 * max_buffer + 1;
   const auto input = make_test_input(total, 48000.0);
+  const auto expected = process_dsp(*fast_dsp, input, max_buffer);
+  for (int capacity : {63, 128, 1024, 4096, max_buffer})
+  {
+    allocation_tracking::run_allocation_test_no_allocations(
+      nullptr, [&]() { fast_dsp->Reset(48000.0, capacity); }, nullptr, reset_test.c_str());
+    const auto actual = process_dsp(*fast_dsp, input, total);
+    compare(expected, actual, channels, capacity, /*tol=*/1.0e-6);
+  }
+
   std::vector<NAM_SAMPLE> output(total, 0.0);
 
   // Warm up caches / any lazy init with one untracked pass.
@@ -445,7 +453,7 @@ void test_process_realtime_safe(int channels)
     fast_dsp->process(const_cast<NAM_SAMPLE**>(in_arr), out_arr, max_buffer);
   }
 
-  for (int block : {1, 32, 64, 128, 256})
+  for (int block : {1, 32, 64, 128, 256, total})
   {
     std::string test_name = "A2FastModel<" + std::to_string(channels) + ">::process block=" + std::to_string(block);
     allocation_tracking::run_allocation_test_no_allocations(
