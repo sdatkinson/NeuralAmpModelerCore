@@ -12,12 +12,12 @@
 
   #include <algorithm>
   #include <array>
+  #include <atomic>
   #include <cmath>
   #include <cstddef>
   #include <cstring>
   #include <iterator>
   #include <memory>
-  #include <mutex>
   #include <sstream>
   #include <stdexcept>
   #include <string>
@@ -35,6 +35,8 @@ namespace a2
 
 namespace
 {
+
+std::atomic<Factory> a2_factory{nullptr};
 
 // =============================================================================
 // A2FastModel<Channels>
@@ -794,45 +796,28 @@ void A2FastModel<Channels>::ProcessChunk(const NAM_SAMPLE* in0, NAM_SAMPLE* out0
 }
 
 // -----------------------------------------------------------------------------
-// The implementation registered with set_factory(), if any. Read once per
-// model created and written rarely, so one lock is enough.
-// -----------------------------------------------------------------------------
-std::mutex& factory_mutex()
-{
-  static std::mutex mutex;
-  return mutex;
-}
-
-Factory& factory_slot()
-{
-  static Factory factory;
-  return factory;
-}
-
-Factory registered_factory()
-{
-  const std::lock_guard<std::mutex> lock(factory_mutex());
-  return factory_slot();
-}
-
-// -----------------------------------------------------------------------------
 // A2FastConfig — wraps the constructed DSP behind the ModelConfig interface.
 // -----------------------------------------------------------------------------
 struct A2FastConfig : public ModelConfig
 {
-  int channels = 0;
+  explicit A2FastConfig(SlimmingMode mode)
+  : mode(mode)
+  {
+  }
 
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
   {
-    if (const Factory factory = registered_factory())
-      if (auto dsp = factory(channels, weights, sampleRate))
+    if (const auto factory = a2_factory.load(); factory != nullptr && sampleRate == kSampleRate)
+    {
+      if (auto dsp = factory(mode, weights))
         return dsp;
-    if (channels == 3)
+    }
+    if (mode == SlimmingMode::Lite)
       return std::make_unique<A2FastModel<3>>(std::move(weights), sampleRate);
-    if (channels == 8)
-      return std::make_unique<A2FastModel<8>>(std::move(weights), sampleRate);
-    throw std::runtime_error("A2FastConfig: unsupported channel count " + std::to_string(channels));
+    return std::make_unique<A2FastModel<8>>(std::move(weights), sampleRate);
   }
+
+  const SlimmingMode mode;
 };
 
 // -----------------------------------------------------------------------------
@@ -1044,16 +1029,12 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
   int ch = 0;
   if (!is_a2_shape(config, &ch))
     throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
-  auto out = std::make_unique<A2FastConfig>();
-  out->channels = ch;
-  return out;
+  return std::make_unique<A2FastConfig>(ch == 3 ? SlimmingMode::Lite : SlimmingMode::Full);
 }
 
 Factory set_factory(Factory factory)
 {
-  const std::lock_guard<std::mutex> lock(factory_mutex());
-  std::swap(factory, factory_slot());
-  return factory;
+  return a2_factory.exchange(factory);
 }
 
 } // namespace a2

@@ -20,6 +20,7 @@
   #include "json.hpp"
 
   #include "NAM/dsp.h"
+  #include "NAM/get_dsp.h"
   #include "NAM/standard/a2/model.h"
   #include "NAM/wavenet/model.h"
 
@@ -484,67 +485,78 @@ void test_process_realtime_safe_full()
   test_process_realtime_safe(8);
 }
 
-// A registered factory builds the A2 models loaded through the dispatcher, is
-// handed the model's channel count and weights, and can decline.
-void test_factory(int channels)
+void test_factory(int channels, nam::a2::SlimmingMode expectedMode)
 {
-  // Stands in for an implementation that lives outside this library.
+  using nam::a2::SlimmingMode;
+
   struct OtherImplementation : public nam::DSP
   {
-    OtherImplementation(double sampleRate)
-    : nam::DSP(1, 1, sampleRate)
+    OtherImplementation(SlimmingMode mode, const std::vector<float>& weights)
+    : nam::DSP(1, 1, nam::a2::kSampleRate)
+    , mode(mode)
+    , weights(weights)
     {
     }
+
+    SlimmingMode mode;
+    std::vector<float> weights;
   };
 
-  const auto cfg = build_a2_config(channels);
   const auto weights = make_deterministic_weights(a2_weight_count(channels), /*seed=*/0xFAC7u + channels);
-  const auto create = [&]() {
-    std::vector<float> w = weights;
-    return nam::wavenet::create_config(cfg, 48000.0)->create(std::move(w), 48000.0);
+  nlohmann::json model = {{"version", nam::LATEST_FULLY_SUPPORTED_NAM_FILE_VERSION},
+                          {"architecture", "WaveNet"},
+                          {"config", build_a2_config(channels)},
+                          {"weights", weights},
+                          {"sample_rate", nam::a2::kSampleRate}};
+  const auto load = [&model]() { return nam::get_dsp(model, {.prewarm = false}); };
+  const nam::a2::Factory factory = [](SlimmingMode mode, const std::vector<float>& w) -> std::unique_ptr<nam::DSP> {
+    return std::make_unique<OtherImplementation>(mode, w);
   };
 
-  int calls = 0;
-  bool decline = false;
-  const auto previous =
-    nam::a2::set_factory([&](int ch, std::vector<float> w, double sampleRate) -> std::unique_ptr<nam::DSP> {
-      calls++;
-      assert(ch == channels);
-      assert(w == weights);
-      assert(sampleRate == 48000.0);
-      if (decline)
-        return nullptr;
-      return std::make_unique<OtherImplementation>(sampleRate);
-    });
-  assert(!previous);
+  const auto previous = nam::a2::set_factory(factory);
+  assert(previous == nullptr);
 
-  auto other = create();
-  assert(calls == 1);
-  assert(dynamic_cast<OtherImplementation*>(other.get()) != nullptr);
+  const auto other = load();
+  const auto* implementation = dynamic_cast<const OtherImplementation*>(other.get());
+  assert(implementation != nullptr);
+  assert(implementation->mode == expectedMode);
+  assert(implementation->weights == weights);
+  assert(implementation->GetExpectedSampleRate() == nam::a2::kSampleRate);
 
-  // Declining leaves the model to this library, weights intact.
-  decline = true;
-  auto declined = create();
-  assert(calls == 2);
+  // Topology alone doesn't establish that the model was trained at 48 kHz.
+  model["sample_rate"] = 44100.0;
+  const auto non48k = load();
+  assert(dynamic_cast<OtherImplementation*>(non48k.get()) == nullptr);
+  assert(non48k->GetExpectedSampleRate() == 44100.0);
+  model.erase("sample_rate");
+  const auto unknownRate = load();
+  assert(dynamic_cast<OtherImplementation*>(unknownRate.get()) == nullptr);
+  assert(unknownRate->GetExpectedSampleRate() == -1.0);
+  model["sample_rate"] = nam::a2::kSampleRate;
+
+  const nam::a2::Factory decline = [](SlimmingMode, const std::vector<float>&) -> std::unique_ptr<nam::DSP> {
+    return nullptr;
+  };
+  const auto replaced = nam::a2::set_factory(decline);
+  assert(replaced == factory);
+  auto declined = load();
   assert(dynamic_cast<OtherImplementation*>(declined.get()) == nullptr);
 
-  // Unregistering goes back to this library's implementation, which the
-  // declined model must match.
-  assert(nam::a2::set_factory(nullptr));
-  auto builtin = create();
-  assert(calls == 2);
-  const auto input = make_test_input(1024, 48000.0);
+  const auto removed = nam::a2::set_factory(previous);
+  assert(removed == decline);
+  auto builtin = load();
+  const auto input = make_test_input(1024, nam::a2::kSampleRate);
   assert(run_dsp(*builtin, input, 64) == run_dsp(*declined, input, 64));
 }
 
 void test_factory_lite()
 {
-  test_factory(3);
+  test_factory(3, nam::a2::SlimmingMode::Lite);
 }
 
 void test_factory_full()
 {
-  test_factory(8);
+  test_factory(8, nam::a2::SlimmingMode::Full);
 }
 
 } // namespace test_a2_fast
