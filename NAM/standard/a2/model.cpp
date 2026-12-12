@@ -805,6 +805,7 @@ struct A2FastConfig : public ModelConfig
   {
   }
 
+  // Note: Sample rate is a required argument by the parent class, but A2 is, by definition, 48k.
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
   {
     if (const auto factory = a2_factory.load(); factory != nullptr && sampleRate == kSampleRate)
