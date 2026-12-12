@@ -10,9 +10,12 @@
 #include "NAM/dsp.h"
 #include "NAM/get_dsp.h"
 #include "NAM/slimmable.h"
+#include "allocation_tracking.h"
 
 namespace test_slimmable_wavenet
 {
+
+using namespace allocation_tracking;
 
 // Helper: load a .nam file as JSON
 nlohmann::json load_nam_json(const std::string& path)
@@ -499,6 +502,46 @@ void test_slimmed_matches_small_model()
       assert(std::abs(out_small[i] - out_large[i]) <= 1e-6);
     }
   }
+}
+
+// Regression test for issue #349: the first process() after SetSlimmableSize() installs
+// the staged model on the audio thread. That install must not allocate or free anything
+// (the previous model is handed back to the writer thread, which alone frees it).
+void test_process_after_slim_change_realtime_safe()
+{
+  auto dsp = nam::get_dsp(std::filesystem::path("example_models/slimmable_wavenet.nam"));
+  assert(dsp != nullptr);
+
+  auto* slimmable = dynamic_cast<nam::SlimmableModel*>(dsp.get());
+  assert(slimmable != nullptr);
+
+  const double sample_rate = dsp->GetExpectedSampleRate() > 0 ? dsp->GetExpectedSampleRate() : 48000.0;
+  const int buffer_size = 64;
+
+  std::vector<NAM_SAMPLE> input(buffer_size, 0.1);
+  std::vector<NAM_SAMPLE> output(buffer_size, 0.0);
+  NAM_SAMPLE* in_ptr = input.data();
+  NAM_SAMPLE* out_ptr = output.data();
+
+  // Warm up at full size so any one-time allocation happens before tracking.
+  dsp->Reset(sample_rate, buffer_size);
+  dsp->process(&in_ptr, &out_ptr, buffer_size);
+
+  slimmable->SetSlimmableSize(0.0);
+  dsp->Reset(sample_rate, buffer_size); // resets the staged model too, before tracking
+
+  run_allocation_test_no_allocations(
+    nullptr, // no setup
+    [&]() {
+      // First call installs the staged model; second call is steady-state.
+      dsp->process(&in_ptr, &out_ptr, buffer_size);
+      dsp->process(&in_ptr, &out_ptr, buffer_size);
+    },
+    nullptr, // no teardown
+    "SlimmableWavenet::process() after SetSlimmableSize()");
+
+  for (int i = 0; i < buffer_size; i++)
+    assert(std::isfinite(output[i]));
 }
 
 } // namespace test_slimmable_wavenet
