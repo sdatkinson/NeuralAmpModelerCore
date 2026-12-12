@@ -8,10 +8,11 @@
     #define NAM_A2_RING_MODE 1
   #endif
 
-  #include "a2_fast.h"
+  #include "model.h"
 
   #include <algorithm>
   #include <array>
+  #include <atomic>
   #include <cmath>
   #include <cstddef>
   #include <cstring>
@@ -25,17 +26,17 @@
 
   #include <Eigen/Dense>
 
-  #include "../dsp.h"
+  #include "../../dsp.h"
 
 namespace nam
 {
-namespace wavenet
-{
-namespace a2_fast
+namespace a2
 {
 
 namespace
 {
+
+std::atomic<Factory> a2_factory{nullptr};
 
 // =============================================================================
 // A2FastModel<Channels>
@@ -799,16 +800,25 @@ void A2FastModel<Channels>::ProcessChunk(const NAM_SAMPLE* in0, NAM_SAMPLE* out0
 // -----------------------------------------------------------------------------
 struct A2FastConfig : public ModelConfig
 {
-  int channels = 0;
+  explicit A2FastConfig(SlimmingMode mode)
+  : mode(mode)
+  {
+  }
 
+  // Note: Sample rate is a required argument by the parent class, but A2 is, by definition, 48k.
   std::unique_ptr<DSP> create(std::vector<float> weights, double sampleRate) override
   {
-    if (channels == 3)
+    if (const auto factory = a2_factory.load(); factory != nullptr && sampleRate == kSampleRate)
+    {
+      if (auto dsp = factory(mode, weights))
+        return dsp;
+    }
+    if (mode == SlimmingMode::Lite)
       return std::make_unique<A2FastModel<3>>(std::move(weights), sampleRate);
-    if (channels == 8)
-      return std::make_unique<A2FastModel<8>>(std::move(weights), sampleRate);
-    throw std::runtime_error("A2FastConfig: unsupported channel count " + std::to_string(channels));
+    return std::make_unique<A2FastModel<8>>(std::move(weights), sampleRate);
   }
+
+  const SlimmingMode mode;
 };
 
 // -----------------------------------------------------------------------------
@@ -1020,13 +1030,15 @@ std::unique_ptr<ModelConfig> create_a2_fast_config(const nlohmann::json& config,
   int ch = 0;
   if (!is_a2_shape(config, &ch))
     throw std::runtime_error("create_a2_fast_config: config does not match A2 shape");
-  auto out = std::make_unique<A2FastConfig>();
-  out->channels = ch;
-  return out;
+  return std::make_unique<A2FastConfig>(ch == 3 ? SlimmingMode::Lite : SlimmingMode::Full);
 }
 
-} // namespace a2_fast
-} // namespace wavenet
+Factory set_factory(Factory factory)
+{
+  return a2_factory.exchange(factory);
+}
+
+} // namespace a2
 } // namespace nam
 
 #endif // NAM_ENABLE_A2_FAST
