@@ -281,6 +281,7 @@ int main()
   // Gating activations tests
   test_gating_activations::TestGatingActivation::test_basic_functionality();
   test_gating_activations::TestGatingActivation::test_with_custom_activations();
+  test_gating_activations::TestGatingActivation::test_multi_chunk_and_aliased_toprows();
   //  test_gating_activations::TestGatingActivation::test_error_handling();
 
   // Wavenet gating compatibility tests
@@ -294,6 +295,7 @@ int main()
   test_gating_activations::TestBlendingActivation::test_with_custom_activations();
   //  test_gating_activations::TestBlendingActivation::test_error_handling();
   test_gating_activations::TestBlendingActivation::test_edge_cases();
+  test_gating_activations::TestBlendingActivation::test_multi_chunk_and_aliased_toprows();
 
   // Detailed blending tests
   test_blending_detailed::TestBlendingDetailed::test_blending_with_different_activations();
