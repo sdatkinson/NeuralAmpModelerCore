@@ -9,6 +9,7 @@
 
 #include "NAM/gating_activations.h"
 #include "NAM/activations.h"
+#include "allocation_tracking.h"
 
 namespace test_gating_activations
 {
@@ -76,6 +77,123 @@ public:
     // In real-time code, we use asserts instead of exceptions for performance
     // These tests would normally crash the program due to asserts
     // In production, these conditions should never occur if the code is used correctly
+  }
+
+  static void test_multi_chunk_and_aliased_toprows()
+  {
+    const int channel_counts[] = {1, 3, 4, 5, 8, 13, 16, 128};
+    const int frame_counts[] = {0, 1, 3, 63, 64, 65, 130};
+
+    nam::activations::ActivationLeakyReLU lrelu(0.05f);
+    nam::activations::ActivationSigmoid sigmoid;
+
+    for (const int ch : channel_counts)
+    {
+      nam::gating_activations::GatingActivation gating(make_test_ptr(lrelu), make_test_ptr(sigmoid), ch);
+
+      for (const int nf : frame_counts)
+      {
+        Eigen::MatrixXf input(2 * ch, nf);
+        for (int f = 0; f < nf; ++f)
+          for (int r = 0; r < 2 * ch; ++r)
+            input(r, f) = std::sin(static_cast<float>(r * 13 + f * 7 + 1) * 0.17f) * 2.0f;
+
+        // Contiguous out-of-place output
+        Eigen::MatrixXf output(ch, nf);
+        output.setConstant(-999.0f);
+        gating.apply(input, output);
+
+        // In-place aliased WaveNet pattern: output = z.topRows(ch).leftCols(nf)
+        Eigen::MatrixXf z = input;
+        auto in_blk = z.leftCols(nf);
+        auto out_blk = z.topRows(ch).leftCols(nf);
+        gating.apply(in_blk, out_blk);
+
+        for (int f = 0; f < nf; ++f)
+        {
+          for (int c = 0; c < ch; ++c)
+          {
+            const float expected = nam::activations::leaky_relu(input(c, f), 0.05f)
+                                   * nam::activations::sigmoid(input(c + ch, f));
+            assert(std::abs(output(c, f) - expected) < 1e-6f);
+            assert(std::abs(z(c, f) - expected) < 1e-6f);
+            // Bottom rows of z must remain untouched
+            assert(z(c + ch, f) == input(c + ch, f));
+          }
+        }
+      }
+    }
+
+    // Multi-channel PReLU across multiple chunks to verify per-channel slope indexing
+    {
+      const int ch = 5;
+      const int nf = 130;
+      std::vector<float> slopes = {0.01f, 0.05f, 0.1f, 0.2f, 0.3f};
+      nam::activations::ActivationPReLU prelu(slopes);
+      nam::activations::ActivationSigmoid sig;
+      nam::gating_activations::GatingActivation gating(make_test_ptr(prelu), make_test_ptr(sig), ch);
+
+      Eigen::MatrixXf input(2 * ch, nf);
+      for (int f = 0; f < nf; ++f)
+        for (int r = 0; r < 2 * ch; ++r)
+          input(r, f) = std::sin(static_cast<float>(r * 11 + f * 5 + 3) * 0.23f) * 2.0f;
+
+      Eigen::MatrixXf output(ch, nf);
+      gating.apply(input, output);
+
+      for (int f = 0; f < nf; ++f)
+      {
+        for (int c = 0; c < ch; ++c)
+        {
+          const float expected =
+            nam::activations::leaky_relu(input(c, f), slopes[c]) * nam::activations::sigmoid(input(c + ch, f));
+          assert(std::abs(output(c, f) - expected) < 1e-6f);
+        }
+      }
+    }
+
+    // Row-major matrix fallback path (!kDirectAccess)
+    {
+      const int ch = 5;
+      const int nf = 130;
+      using RowMajorMatrixXf = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+      RowMajorMatrixXf input(2 * ch, nf);
+      for (int f = 0; f < nf; ++f)
+        for (int r = 0; r < 2 * ch; ++r)
+          input(r, f) = std::sin(static_cast<float>(r * 13 + f * 7 + 1) * 0.17f) * 2.0f;
+
+      RowMajorMatrixXf output(ch, nf);
+      nam::gating_activations::GatingActivation gating(make_test_ptr(lrelu), make_test_ptr(sigmoid), ch);
+      gating.apply(input, output);
+
+      for (int f = 0; f < nf; ++f)
+      {
+        for (int c = 0; c < ch; ++c)
+        {
+          const float expected =
+            nam::activations::leaky_relu(input(c, f), 0.05f) * nam::activations::sigmoid(input(c + ch, f));
+          assert(std::abs(output(c, f) - expected) < 1e-6f);
+        }
+      }
+    }
+
+    // Real-time zero-allocation check across multi-chunk aliased apply()
+    {
+      const int ch = 16;
+      const int nf = 130;
+      nam::activations::ActivationLeakyReLU lrelu_rt(0.01f);
+      nam::activations::ActivationSigmoid sig_rt;
+      nam::gating_activations::GatingActivation gating(make_test_ptr(lrelu_rt), make_test_ptr(sig_rt), ch);
+
+      Eigen::MatrixXf z(2 * ch, nf);
+      z.setConstant(0.5f);
+      auto in_blk = z.leftCols(nf);
+      auto out_blk = z.topRows(ch).leftCols(nf);
+
+      allocation_tracking::run_allocation_test_no_allocations(
+        nullptr, [&]() { gating.apply(in_blk, out_blk); }, nullptr,
+        "GatingActivation::apply multi-chunk aliased topRows");
+    }
   }
 };
 
@@ -214,6 +332,157 @@ public:
     // Should handle large values without issues
     assert(output.rows() == 1);
     assert(output.cols() == 1);
+  }
+
+  static void test_multi_chunk_and_aliased_toprows()
+  {
+    const int channel_counts[] = {1, 3, 4, 5, 8, 13, 16, 128};
+    const int frame_counts[] = {0, 1, 3, 63, 64, 65, 130};
+
+    nam::activations::ActivationLeakyReLU lrelu(0.05f);
+    nam::activations::ActivationSigmoid sigmoid;
+
+    for (const int ch : channel_counts)
+    {
+      nam::gating_activations::BlendingActivation blending(make_test_ptr(lrelu), make_test_ptr(sigmoid), ch);
+
+      for (const int nf : frame_counts)
+      {
+        Eigen::MatrixXf input(2 * ch, nf);
+        for (int f = 0; f < nf; ++f)
+          for (int r = 0; r < 2 * ch; ++r)
+            input(r, f) = std::sin(static_cast<float>(r * 17 + f * 9 + 2) * 0.19f) * 2.0f;
+
+        // Contiguous out-of-place output
+        Eigen::MatrixXf output(ch, nf);
+        output.setConstant(-999.0f);
+        blending.apply(input, output);
+
+        // In-place aliased WaveNet pattern: output = z.topRows(ch).leftCols(nf)
+        Eigen::MatrixXf z = input;
+        auto in_blk = z.leftCols(nf);
+        auto out_blk = z.topRows(ch).leftCols(nf);
+        blending.apply(in_blk, out_blk);
+
+        for (int f = 0; f < nf; ++f)
+        {
+          for (int c = 0; c < ch; ++c)
+          {
+            const float pre = input(c, f);
+            const float act = nam::activations::leaky_relu(pre, 0.05f);
+            const float alpha = nam::activations::sigmoid(input(c + ch, f));
+            const float expected = alpha * act + (1.0f - alpha) * pre;
+            assert(std::abs(output(c, f) - expected) < 1e-6f);
+            assert(std::abs(z(c, f) - expected) < 1e-6f);
+            // Bottom rows of z must remain untouched
+            assert(z(c + ch, f) == input(c + ch, f));
+          }
+        }
+      }
+    }
+
+    // Multi-channel PReLU across multiple chunks to verify per-channel slope indexing
+    {
+      const int ch = 5;
+      const int nf = 130;
+      std::vector<float> slopes = {0.01f, 0.05f, 0.1f, 0.2f, 0.3f};
+      nam::activations::ActivationPReLU prelu(slopes);
+      nam::activations::ActivationSigmoid sig;
+      nam::gating_activations::BlendingActivation blending(make_test_ptr(prelu), make_test_ptr(sig), ch);
+
+      Eigen::MatrixXf input(2 * ch, nf);
+      for (int f = 0; f < nf; ++f)
+        for (int r = 0; r < 2 * ch; ++r)
+          input(r, f) = std::sin(static_cast<float>(r * 7 + f * 13 + 1) * 0.21f) * 2.0f;
+
+      Eigen::MatrixXf output(ch, nf);
+      blending.apply(input, output);
+
+      for (int f = 0; f < nf; ++f)
+      {
+        for (int c = 0; c < ch; ++c)
+        {
+          const float pre = input(c, f);
+          const float act = nam::activations::leaky_relu(pre, slopes[c]);
+          const float alpha = nam::activations::sigmoid(input(c + ch, f));
+          const float expected = alpha * act + (1.0f - alpha) * pre;
+          assert(std::abs(output(c, f) - expected) < 1e-6f);
+        }
+      }
+    }
+
+    // Partial shifted overlap fallback (!exact_inplace && !disjoint)
+    {
+      const int ch = 5;
+      const int nf = 130;
+      Eigen::MatrixXf input(2 * ch, nf);
+      for (int f = 0; f < nf; ++f)
+        for (int r = 0; r < 2 * ch; ++r)
+          input(r, f) = std::sin(static_cast<float>(r * 19 + f * 11 + 5) * 0.17f) * 2.0f;
+
+      Eigen::MatrixXf z = input;
+      auto in_blk = z.leftCols(nf);
+      auto out_blk = z.middleRows(1, ch).leftCols(nf);
+      nam::gating_activations::BlendingActivation blending(make_test_ptr(lrelu), make_test_ptr(sigmoid), ch);
+      blending.apply(in_blk, out_blk);
+
+      for (int f = 0; f < nf; ++f)
+      {
+        for (int c = 0; c < ch; ++c)
+        {
+          const float pre = input(c, f);
+          const float act = nam::activations::leaky_relu(pre, 0.05f);
+          const float alpha = nam::activations::sigmoid(input(c + ch, f));
+          const float expected = alpha * act + (1.0f - alpha) * pre;
+          assert(std::abs(z(c + 1, f) - expected) < 1e-6f);
+        }
+      }
+    }
+
+    // Row-major matrix fallback path (!kDirectAccess)
+    {
+      const int ch = 5;
+      const int nf = 130;
+      using RowMajorMatrixXf = Eigen::Matrix<float, Eigen::Dynamic, Eigen::Dynamic, Eigen::RowMajor>;
+      RowMajorMatrixXf input(2 * ch, nf);
+      for (int f = 0; f < nf; ++f)
+        for (int r = 0; r < 2 * ch; ++r)
+          input(r, f) = std::sin(static_cast<float>(r * 17 + f * 9 + 2) * 0.19f) * 2.0f;
+
+      RowMajorMatrixXf output(ch, nf);
+      nam::gating_activations::BlendingActivation blending(make_test_ptr(lrelu), make_test_ptr(sigmoid), ch);
+      blending.apply(input, output);
+
+      for (int f = 0; f < nf; ++f)
+      {
+        for (int c = 0; c < ch; ++c)
+        {
+          const float pre = input(c, f);
+          const float act = nam::activations::leaky_relu(pre, 0.05f);
+          const float alpha = nam::activations::sigmoid(input(c + ch, f));
+          const float expected = alpha * act + (1.0f - alpha) * pre;
+          assert(std::abs(output(c, f) - expected) < 1e-6f);
+        }
+      }
+    }
+
+    // Real-time zero-allocation check across multi-chunk aliased apply()
+    {
+      const int ch = 16;
+      const int nf = 130;
+      nam::activations::ActivationLeakyReLU lrelu_rt(0.01f);
+      nam::activations::ActivationSigmoid sig_rt;
+      nam::gating_activations::BlendingActivation blending(make_test_ptr(lrelu_rt), make_test_ptr(sig_rt), ch);
+
+      Eigen::MatrixXf z(2 * ch, nf);
+      z.setConstant(0.5f);
+      auto in_blk = z.leftCols(nf);
+      auto out_blk = z.topRows(ch).leftCols(nf);
+
+      allocation_tracking::run_allocation_test_no_allocations(
+        nullptr, [&]() { blending.apply(in_blk, out_blk); }, nullptr,
+        "BlendingActivation::apply multi-chunk aliased topRows");
+    }
   }
 };
 
