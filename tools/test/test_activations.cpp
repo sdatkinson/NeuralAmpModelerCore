@@ -11,6 +11,7 @@
 #include <cmath>
 
 #include "NAM/activations.h"
+#include "allocation_tracking.h"
 
 namespace test_activations
 {
@@ -475,6 +476,122 @@ public:
       threw = true;
     }
     assert(threw);
+  }
+};
+
+class TestBatchActivations
+{
+public:
+  static void test_batch_accuracy_and_tails()
+  {
+    const long lengths[] = {0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 257};
+
+    nam::activations::ActivationTanh a_tanh;
+    nam::activations::ActivationSigmoid a_sig;
+    nam::activations::ActivationSwish a_swish;
+    nam::activations::ActivationHardSwish a_hswish;
+    nam::activations::ActivationSoftsign a_softsign;
+    nam::activations::ActivationLeakyHardTanh a_lht(-1.0f, 1.0f, 0.01f, 0.05f);
+
+    auto check_activation = [&](nam::activations::Activation& act, auto ref_fn, float tol) {
+      for (const long n : lengths)
+      {
+        std::vector<float> src(static_cast<std::size_t>(n));
+        for (long i = 0; i < n; ++i)
+        {
+          // Span [-12, +12] plus edge values on larger slices
+          src[static_cast<std::size_t>(i)] = std::sin(static_cast<float>(i) * 0.37f + 0.1f) * 12.0f;
+        }
+        if (n >= 6)
+        {
+          src[0] = 0.0f;
+          src[1] = -0.0f;
+          src[2] = -100.0f;
+          src[3] = 100.0f;
+          src[4] = -1000.0f;
+          src[5] = 1000.0f;
+        }
+        std::vector<float> dst = src;
+        act.apply(dst.data(), n);
+        for (long i = 0; i < n; ++i)
+        {
+          const float expected = ref_fn(src[static_cast<std::size_t>(i)]);
+          const float actual = dst[static_cast<std::size_t>(i)];
+          assert(std::isfinite(actual));
+          assert(std::fabs(actual - expected) <= tol);
+        }
+      }
+    };
+
+    check_activation(a_tanh, [](float x) { return std::tanh(x); }, 2e-6f);
+    check_activation(a_sig, [](float x) { return nam::activations::sigmoid(x); }, 2e-6f);
+    check_activation(a_swish, [](float x) { return nam::activations::swish(x); }, 5e-6f);
+    check_activation(a_hswish, [](float x) { return nam::activations::hardswish(x); }, 1e-6f);
+    check_activation(a_softsign, [](float x) { return nam::activations::softsign(x); }, 2e-6f);
+    check_activation(
+      a_lht, [](float x) { return nam::activations::leaky_hardtanh(x, -1.0f, 1.0f, 0.01f, 0.05f); }, 1e-6f);
+
+    // Odd symmetry check for Tanh: tanh(-x) == -tanh(x)
+    {
+      std::vector<float> pos = {0.0f, 1e-5f, 0.25f, 1.0f, 2.5f, 5.0f, 10.0f, 50.0f, 0.73f};
+      std::vector<float> neg(pos.size());
+      for (std::size_t i = 0; i < pos.size(); ++i)
+        neg[i] = -pos[i];
+      a_tanh.apply(pos.data(), static_cast<long>(pos.size()));
+      a_tanh.apply(neg.data(), static_cast<long>(neg.size()));
+      for (std::size_t i = 0; i < pos.size(); ++i)
+        assert(std::fabs(pos[i] + neg[i]) <= 1e-7f);
+    }
+
+    // Multi-channel PReLU parity across 1, 3, 4, 5, 8, 13 channels (flat pointer & Eigen::MatrixXf)
+    for (const int ch : {1, 3, 4, 5, 8, 13})
+    {
+      std::vector<float> slopes(static_cast<std::size_t>(ch));
+      for (int c = 0; c < ch; ++c)
+        slopes[static_cast<std::size_t>(c)] = 0.01f + 0.02f * static_cast<float>(c);
+      nam::activations::ActivationPReLU prelu(slopes);
+
+      const int frames = 17;
+      Eigen::MatrixXf mat(ch, frames);
+      for (int f = 0; f < frames; ++f)
+        for (int c = 0; c < ch; ++c)
+          mat(c, f) = std::sin(static_cast<float>(f * 13 + c * 7 + 1) * 0.29f) * 3.0f;
+
+      Eigen::MatrixXf mat_copy = mat;
+      prelu.apply(mat);
+      prelu.apply(mat_copy.data(), static_cast<long>(ch * frames));
+
+      for (int f = 0; f < frames; ++f)
+      {
+        for (int c = 0; c < ch; ++c)
+        {
+          const float orig = std::sin(static_cast<float>(f * 13 + c * 7 + 1) * 0.29f) * 3.0f;
+          const float expected = nam::activations::leaky_relu(orig, slopes[static_cast<std::size_t>(c)]);
+          assert(std::fabs(mat(c, f) - expected) <= 1e-6f);
+          assert(std::fabs(mat_copy(c, f) - expected) <= 1e-6f);
+        }
+      }
+    }
+
+    // Real-time zero-allocation check for vectorized batch activations
+    {
+      std::vector<float> buf(257, 0.25f);
+      nam::activations::ActivationPReLU prelu8(
+        std::vector<float>{0.01f, 0.02f, 0.03f, 0.04f, 0.05f, 0.06f, 0.07f, 0.08f});
+      std::vector<float> buf8(128, -0.5f);
+      allocation_tracking::run_allocation_test_no_allocations(
+        nullptr,
+        [&]() {
+          a_tanh.apply(buf.data(), static_cast<long>(buf.size()));
+          a_sig.apply(buf.data(), static_cast<long>(buf.size()));
+          a_swish.apply(buf.data(), static_cast<long>(buf.size()));
+          a_hswish.apply(buf.data(), static_cast<long>(buf.size()));
+          a_softsign.apply(buf.data(), static_cast<long>(buf.size()));
+          a_lht.apply(buf.data(), static_cast<long>(buf.size()));
+          prelu8.apply(buf8.data(), static_cast<long>(buf8.size()));
+        },
+        nullptr, "Batch activations apply() zero allocations");
+    }
   }
 };
 
