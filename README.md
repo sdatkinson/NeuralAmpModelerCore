@@ -6,14 +6,31 @@ Core C++ DSP library for NAM plugins.
 
 For an example of how to use, see [NeuralAmpModelerPlugin](https://github.com/sdatkinson/NeuralAmpModelerPlugin).
 
+## Building the tools
+
+On Linux or macOS, install CMake and a C++20 compiler such as Clang.
+Run these commands from the NeuralAmpModelerCore repository root so the
+tests can find the example files.
+
+```sh
+git submodule update --init --recursive
+CXX=clang++ cmake -S . -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build -j4
+./build/tools/loadmodel example_models/wavenet.nam
+./build/tools/run_tests
+```
+
+If you only need the tools used by [NamIntegrationTests](https://github.com/Atkinson-Advanced-Modeling/NamIntegrationTests),
+run `cmake --build build --target loadmodel render -j4` after configuring.
+Both executables will be in `build/tools/`. For other build configurations,
+see the [CI workflow](.github/workflows/build.yml).
+
 ## Included Tools
 
-This repo includes a few helpful tools.
-For guidance on building them, have a look at the workflow provided in `.github/workflows/build.yml`.
-
-* [`run_tests`](https://github.com/sdatkinson/NeuralAmpModelerCore/blob/761fa968766bcf67d3035320c195969d9ba41fa1/tools/CMakeLists.txt#L15), which runs a suite of unit tests.
-* [`loadmodel`](https://github.com/sdatkinson/NeuralAmpModelerCore/blob/761fa968766bcf67d3035320c195969d9ba41fa1/tools/CMakeLists.txt#L13), which allows you to test loading a `.nam` file.
-* [`benchmodel`](https://github.com/sdatkinson/NeuralAmpModelerCore/blob/761fa968766bcf67d3035320c195969d9ba41fa1/tools/CMakeLists.txt#L14), which allows you to test how quickly a model runs in real time. _Note: For more granular profiling tools, check out the [`main-profiling`](https://github.com/sdatkinson/NeuralAmpModelerCore/tree/main-profiling) branch.
+* [`run_tests`](tools/run_tests.cpp) runs the unit tests.
+* [`loadmodel`](tools/loadmodel.cpp) checks whether Core can load a `.nam` file.
+* [`render`](tools/render.cpp) processes a WAV file through a model.
+* [`benchmodel`](tools/benchmodel.cpp) measures how quickly a model runs. For more granular profiling tools, see the [`main-profiling`](https://github.com/sdatkinson/NeuralAmpModelerCore/tree/main-profiling) branch.
 
 ## Sharp edges
 This library uses [Eigen](http://eigen.tuxfamily.org) to do the linear algebra routines that its neural networks require. Since these models hold their parameters as eigen object members, there is a risk with certain compilers and compiler optimizations that their memory is not aligned properly. This can be worked around by providing two preprocessor macros: `EIGEN_MAX_ALIGN_BYTES 0` and `EIGEN_DONT_VECTORIZE`, though this will probably harm performance. See [Structs Having Eigen Members](http://eigen.tuxfamily.org/dox-3.2/group__TopicStructHavingEigenMembers.html) for more information. This is being tracked as [Issue 67](https://github.com/sdatkinson/NeuralAmpModelerCore/issues/67).
