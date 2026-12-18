@@ -1,23 +1,8 @@
 #pragma once
 
+#include <atomic>
 #include <memory>
 #include <vector>
-
-// std::atomic<std::shared_ptr<T>> requires C++20 library support (libstdc++ >= GCC 12).
-// Where it is unavailable -- libc++ (any version so far) and older libstdc++ such as the
-// one shipped with GCC 9 -- fall back to the deprecated std::atomic_* free-function
-// overloads for shared_ptr, which provide the same acquire/release semantics. Keyed on the
-// C++20 feature-test macro rather than on a specific standard library so the right path is
-// chosen for every compiler.
-#if defined(__cpp_lib_atomic_shared_ptr) && __cpp_lib_atomic_shared_ptr >= 201711L
-  #define NAM_HAS_ATOMIC_SHARED_PTR 1
-#else
-  #define NAM_HAS_ATOMIC_SHARED_PTR 0
-#endif
-
-#if NAM_HAS_ATOMIC_SHARED_PTR
-  #include <atomic>
-#endif
 
 #include "../dsp.h"
 #include "json.hpp"
@@ -37,8 +22,22 @@ namespace slimmable_wavenet
 /// maps the ratio to a channel count per array, extracts a weight subset, builds
 /// modified LayerArrayParams, and constructs a replacement WaveNet published to a staging
 /// slot (release). process() takes the slot (acquire/release) and installs the new WaveNet
-/// before DSP. libc++ uses std::atomic_* free functions on shared_ptr; other STLs use
-/// std::atomic<std::shared_ptr<…>>.
+/// before DSP.
+///
+/// The handoff uses raw pointers through std::atomic<T*> slots, which are lock-free on all
+/// supported platforms. (std::atomic<std::shared_ptr<T>> is not lock-free anywhere: libc++
+/// implements it with a process-wide pool of 32 mutexes, so process() could block on an
+/// unrelated thread holding one.) Only the writer thread (SetSlimmableSize()) ever frees a
+/// model: process() hands the swapped-out model back through a retired slot instead of
+/// freeing it on the audio thread. Between two SetSlimmableSize() calls the audio thread
+/// can swap at most twice (the model staged by the previous call, plus the one staged by
+/// the current call), so two retired slots always suffice and a staged model never waits
+/// for another SetSlimmableSize() call to be installed.
+///
+/// Threading contract: at most one thread calls process() (the audio thread) and at most
+/// one (other) thread calls SetSlimmableSize() at a time. Reset(), prewarm(),
+/// SetPrewarmOnReset() and destruction must not run concurrently with process() or
+/// SetSlimmableSize().
 class SlimmableWavenet : public DSP, public SlimmableModel
 {
 public:
@@ -54,6 +53,8 @@ public:
                    std::vector<std::vector<int>> per_array_allowed_channels, int in_channels, float head_scale,
                    bool with_head, nlohmann::json condition_dsp_json, std::vector<float> full_weights,
                    double expected_sample_rate);
+
+  ~SlimmableWavenet() override;
 
   void process(NAM_SAMPLE** input, NAM_SAMPLE** output, const int num_frames) override;
   void prewarm() override;
@@ -74,23 +75,20 @@ private:
   bool _with_head;
   nlohmann::json _condition_dsp_json;
   std::vector<float> _full_weights;
-  /// Shared ownership so a staged model can be moved onto the active slot without
-  /// transferring from a concurrent writer.
-  std::shared_ptr<DSP> _active_model;
-
   struct StagedSlimModel
-  {
-    std::shared_ptr<DSP> model;
-    std::vector<int> channels;
-  };
-#if NAM_HAS_ATOMIC_SHARED_PTR
-  std::atomic<std::shared_ptr<StagedSlimModel>> _pending_staged;
-#else
-  /// Staged model; synchronized via deprecated std::atomic_* overloads for shared_ptr only.
-  std::shared_ptr<StagedSlimModel> _pending_staged;
-#endif
+  { std::unique_ptr<DSP> model; };
 
-  std::vector<int> _current_channels;
+  /// Audio thread only (plus non-concurrent Reset()/prewarm()/destruction).
+  std::unique_ptr<StagedSlimModel> _active_model;
+  /// Writer thread -> audio thread. The writer frees any unconsumed staged model.
+  std::atomic<StagedSlimModel*> _pending_staged{nullptr};
+  /// Audio thread -> writer thread. Only the writer frees these. The audio thread only
+  /// ever stores to a slot it observed empty and never dereferences the pointer value.
+  std::atomic<StagedSlimModel*> _retired[2]{nullptr, nullptr};
+  /// Writer thread only. Replaces the writer's former reads of the audio-owned active
+  /// model's channels, which raced with process().
+  std::vector<int> _requested_channels;
+
   int _current_buffer_size = 0;
   double _current_sample_rate = 0.0;
 
@@ -98,11 +96,6 @@ private:
   std::unique_ptr<DSP> _create_wavenet_for_channels(const std::vector<int>& target_channels);
   void _rebuild_model(const std::vector<int>& target_channels);
   void _stage_rebuild_model(const std::vector<int>& target_channels);
-
-  void _pending_clear_release();
-  std::shared_ptr<StagedSlimModel> _pending_load_acquire() const;
-  void _pending_store_release(std::shared_ptr<StagedSlimModel> p);
-  std::shared_ptr<StagedSlimModel> _pending_exchange_take_acq_rel();
 };
 
 // Config / registration
