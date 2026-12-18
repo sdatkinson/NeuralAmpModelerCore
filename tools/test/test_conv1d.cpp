@@ -947,4 +947,86 @@ void test_process_1x4_kernel16_matches_reference()
   test_process_matches_reference(
     /*in_channels=*/4, /*out_channels=*/1, /*kernel_size=*/16, /*do_bias=*/true, /*dilation=*/1, /*num_frames=*/23);
 }
+
+void test_process_shapes_and_chunks_matches_reference()
+{
+  // Dense shapes exercising 3x3, 4x4_k3, out1, strip4/8/16, RemRows=1/2/3, odd frame tails,
+  // with/without bias, and multi-chunk tap accumulation (kernel_size > 32).
+  test_process_matches_reference(3, 3, 6, true, 2, 19);
+  test_process_matches_reference(3, 3, 6, false, 1, 3);
+  test_process_matches_reference(3, 3, 35, true, 1, 13);
+  test_process_matches_reference(4, 4, 3, true, 2, 17);
+  test_process_matches_reference(4, 4, 3, false, 1, 2);
+  test_process_matches_reference(4, 4, 35, true, 1, 13);
+  test_process_matches_reference(5, 5, 3, true, 2, 19);
+  test_process_matches_reference(6, 6, 3, true, 1, 15);
+  test_process_matches_reference(7, 7, 3, false, 2, 17);
+  test_process_matches_reference(8, 8, 6, true, 4, 23);
+  test_process_matches_reference(8, 16, 3, true, 4, 19);
+  test_process_matches_reference(16, 16, 3, false, 2, 21);
+  test_process_matches_reference(16, 32, 3, true, 2, 19);
+  test_process_matches_reference(13, 19, 5, true, 2, 17);
+  test_process_matches_reference(5, 1, 16, true, 1, 19);
+  test_process_matches_reference(8, 1, 16, false, 1, 17);
+  test_process_matches_reference(16, 1, 35, true, 1, 13);
+  test_process_matches_reference(8, 16, 35, true, 1, 13);
+
+  // Depthwise and grouped parity against Conv1D::process_() (including multi-chunk kernel_size=35)
+  struct GroupCase
+  {
+    int in_ch;
+    int out_ch;
+    int k;
+    int dil;
+    int groups;
+    bool bias;
+    int frames;
+  };
+  const GroupCase cases[] = {
+    {3, 3, 6, 2, 3, true, 19},    {4, 4, 3, 2, 4, false, 17},  {5, 5, 3, 1, 5, true, 15},
+    {8, 8, 6, 2, 8, true, 19},    {13, 13, 3, 2, 13, true, 17}, {16, 16, 35, 1, 16, true, 13},
+    {16, 16, 3, 2, 4, true, 19},  {8, 16, 3, 2, 2, true, 17},  {6, 9, 5, 1, 3, false, 15},
+    {12, 12, 35, 1, 2, true, 13},
+  };
+  for (const auto& tc : cases)
+  {
+    nam::Conv1D conv;
+    conv.set_size_(tc.in_ch, tc.out_ch, tc.k, tc.bias, tc.dil, tc.groups);
+    const long nw = conv.get_num_weights();
+    std::vector<float> weights(static_cast<size_t>(nw));
+    for (long i = 0; i < nw; ++i)
+      weights[static_cast<size_t>(i)] = 0.05f * std::sin(static_cast<float>(i + 1) * 0.617f);
+    auto it = weights.begin();
+    conv.set_weights_(it);
+    conv.SetMaxBufferSize(64);
+
+    const int lookback = (tc.k - 1) * tc.dil;
+    const int total_cols = lookback + tc.frames;
+    Eigen::MatrixXf full_in(tc.in_ch, total_cols);
+    full_in.setZero();
+    for (int f = 0; f < tc.frames; ++f)
+    {
+      for (int c = 0; c < tc.in_ch; ++c)
+      {
+        full_in(c, lookback + f) = std::sin(static_cast<float>(f * 11 + c * 7 + 3) * 0.23f);
+      }
+    }
+
+    Eigen::MatrixXf ref_out(tc.out_ch, tc.frames);
+    ref_out.setZero();
+    conv.process_(full_in, ref_out, lookback, tc.frames, 0);
+
+    Eigen::MatrixXf chunk_in = full_in.rightCols(tc.frames);
+    conv.Process(chunk_in, tc.frames);
+    const Eigen::MatrixXf& got = conv.GetOutput();
+
+    for (int f = 0; f < tc.frames; ++f)
+    {
+      for (int o = 0; o < tc.out_ch; ++o)
+      {
+        assert(std::fabs(got(o, f) - ref_out(o, f)) < 1e-4f);
+      }
+    }
+  }
+}
 }; // namespace test_conv1d

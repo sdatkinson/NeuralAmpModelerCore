@@ -155,6 +155,7 @@ int main()
   test_conv1d::test_get_num_weights_grouped();
   test_conv1d::test_process_8x4_kernel6_matches_reference();
   test_conv1d::test_process_1x4_kernel16_matches_reference();
+  test_conv1d::test_process_shapes_and_chunks_matches_reference();
 
   test_conv_1x1::test_construct();
   test_conv_1x1::test_construct_with_groups();
