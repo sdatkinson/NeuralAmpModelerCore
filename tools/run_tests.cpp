@@ -86,6 +86,7 @@ int main()
   test_activations::TestTypedActivationConfig::test_from_json_softsign_string();
   test_activations::TestTypedActivationConfig::test_from_json_softsign_object();
   test_activations::TestTypedActivationConfig::test_unknown_activation_throws();
+  test_activations::TestBatchActivations::test_batch_accuracy_and_tails();
 
   test_dsp::test_construct();
   test_dsp::test_get_input_level();

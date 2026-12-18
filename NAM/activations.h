@@ -182,13 +182,7 @@ public:
 class ActivationTanh : public Activation
 {
 public:
-  void apply(float* data, long size) override
-  {
-    for (long pos = 0; pos < size; pos++)
-    {
-      data[pos] = std::tanh(data[pos]);
-    }
-  }
+  void apply(float* data, long size) override;
 };
 
 class ActivationHardTanh : public Activation
@@ -214,13 +208,7 @@ public:
     min_slope = min_slope_;
     max_slope = max_slope_;
   }
-  void apply(float* data, long size) override
-  {
-    for (long pos = 0; pos < size; pos++)
-    {
-      data[pos] = leaky_hardtanh(data[pos], min_val, max_val, min_slope, max_slope);
-    }
-  }
+  void apply(float* data, long size) override;
 
 private:
   float min_val = -1.0;
@@ -279,49 +267,8 @@ public:
   }
   ActivationPReLU(std::vector<float> ns) { negative_slopes = ns; }
 
-  void apply(float* data, long size) override
-  {
-    // Assume column-major (this is brittle)
-#ifndef NDEBUG
-    if (size % negative_slopes.size() != 0)
-    {
-      throw std::invalid_argument("PReLU.apply(*data, size) was given an array of size " + std::to_string(size)
-                                  + " but the activation has " + std::to_string(negative_slopes.size())
-                                  + " channels, which doesn't divide evenly.");
-    }
-#endif
-    for (long pos = 0; pos < size; pos++)
-    {
-      const float negative_slope = negative_slopes[pos % negative_slopes.size()];
-      data[pos] = leaky_relu(data[pos], negative_slope);
-    }
-  }
-
-  void apply(Eigen::MatrixXf& matrix) override
-  {
-    // Matrix is organized as (channels, time_steps)
-    unsigned long actual_channels = static_cast<unsigned long>(matrix.rows());
-
-    // Fail loudly if input has more channels than activation
-#ifndef NDEBUG
-    if (actual_channels != negative_slopes.size())
-    {
-      throw std::invalid_argument("PReLU: Received " + std::to_string(actual_channels)
-                                  + " channels, but activation has " + std::to_string(negative_slopes.size())
-                                  + " channels");
-    }
-#endif
-
-    // Apply each negative slope to its corresponding channel
-    for (unsigned long channel = 0; channel < actual_channels; channel++)
-    {
-      // Apply the negative slope to all time steps in this channel
-      for (int time_step = 0; time_step < matrix.cols(); time_step++)
-      {
-        matrix(channel, time_step) = leaky_relu(matrix(channel, time_step), negative_slopes[channel]);
-      }
-    }
-  }
+  void apply(float* data, long size) override;
+  void apply(Eigen::MatrixXf& matrix) override;
 
 private:
   std::vector<float> negative_slopes;
@@ -331,41 +278,25 @@ private:
 class ActivationSigmoid : public Activation
 {
 public:
-  void apply(float* data, long size) override
-  {
-    for (long pos = 0; pos < size; pos++)
-      data[pos] = sigmoid(data[pos]);
-  }
+  void apply(float* data, long size) override;
 };
 
 class ActivationSwish : public Activation
 {
 public:
-  void apply(float* data, long size) override
-  {
-    for (long pos = 0; pos < size; pos++)
-      data[pos] = swish(data[pos]);
-  }
+  void apply(float* data, long size) override;
 };
 
 class ActivationHardSwish : public Activation
 {
 public:
-  void apply(float* data, long size) override
-  {
-    for (long pos = 0; pos < size; pos++)
-      data[pos] = hardswish(data[pos]);
-  }
+  void apply(float* data, long size) override;
 };
 
 class ActivationSoftsign : public Activation
 {
 public:
-  void apply(float* data, long size) override
-  {
-    for (long pos = 0; pos < size; pos++)
-      data[pos] = softsign(data[pos]);
-  }
+  void apply(float* data, long size) override;
 };
 
 class FastLUTActivation : public Activation
