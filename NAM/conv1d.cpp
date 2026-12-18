@@ -1,8 +1,985 @@
 #include "conv1d.h"
 #include "compiler.h"
+#include <algorithm>
 #include <cassert>
+#include <cstddef>
 #include <cstring>
 #include <stdexcept>
+
+#ifndef NAM_CONV1D_NEON
+  #if defined(__aarch64__) || defined(_M_ARM64)
+    #define NAM_CONV1D_NEON 1
+  #else
+    #define NAM_CONV1D_NEON 0
+  #endif
+#endif
+
+#if NAM_CONV1D_NEON
+  #if defined(_MSC_VER) && !defined(__clang__)
+    #include <arm64_neon.h>
+  #else
+    #include <arm_neon.h>
+  #endif
+#endif
+
+#if NAM_CONV1D_NEON
+namespace
+{
+
+constexpr int kNeonMaxTapChunk = 32;
+
+// Fused depthwise Conv1D pass over a chunk of kernel taps (all taps in one pass
+// for kernel_size <= 32). First chunk seeds with bias (or zero), subsequent chunks
+// accumulate into out_ptr.
+void conv1d_depthwise_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                           float* NAM_RESTRICT out_ptr, const int channels, const int num_frames, const int num_taps,
+                           const bool first_chunk)
+{
+  const bool has_bias = first_chunk && (bias_ptr != nullptr);
+  int f0 = 0;
+  for (; f0 + 4 <= num_frames; f0 += 4)
+  {
+    float* o0 = out_ptr + static_cast<size_t>(f0) * channels;
+    float* o1 = o0 + channels;
+    float* o2 = o1 + channels;
+    float* o3 = o2 + channels;
+
+    int c = 0;
+    for (; c + 4 <= channels; c += 4)
+    {
+      float32x4_t a0, a1, a2, a3;
+      if (first_chunk)
+      {
+        const float32x4_t init = has_bias ? vld1q_f32(bias_ptr + c) : vdupq_n_f32(0.0f);
+        a0 = init;
+        a1 = init;
+        a2 = init;
+        a3 = init;
+      }
+      else
+      {
+        a0 = vld1q_f32(o0 + c);
+        a1 = vld1q_f32(o1 + c);
+        a2 = vld1q_f32(o2 + c);
+        a3 = vld1q_f32(o3 + c);
+      }
+
+      for (int k = 0; k < num_taps; ++k)
+      {
+        const float32x4_t w = vld1q_f32(w_ptrs[k] + c);
+        const float* inp = in_ptrs[k] + static_cast<size_t>(f0) * channels + c;
+        a0 = vfmaq_f32(a0, w, vld1q_f32(inp));
+        a1 = vfmaq_f32(a1, w, vld1q_f32(inp + channels));
+        a2 = vfmaq_f32(a2, w, vld1q_f32(inp + 2 * channels));
+        a3 = vfmaq_f32(a3, w, vld1q_f32(inp + 3 * channels));
+      }
+
+      vst1q_f32(o0 + c, a0);
+      vst1q_f32(o1 + c, a1);
+      vst1q_f32(o2 + c, a2);
+      vst1q_f32(o3 + c, a3);
+    }
+
+    for (; c < channels; ++c)
+    {
+      float a0, a1, a2, a3;
+      if (first_chunk)
+      {
+        const float init = has_bias ? bias_ptr[c] : 0.0f;
+        a0 = init;
+        a1 = init;
+        a2 = init;
+        a3 = init;
+      }
+      else
+      {
+        a0 = o0[c];
+        a1 = o1[c];
+        a2 = o2[c];
+        a3 = o3[c];
+      }
+      for (int k = 0; k < num_taps; ++k)
+      {
+        const float w = w_ptrs[k][c];
+        const float* inp = in_ptrs[k] + static_cast<size_t>(f0) * channels + c;
+        a0 += w * inp[0];
+        a1 += w * inp[channels];
+        a2 += w * inp[2 * channels];
+        a3 += w * inp[3 * channels];
+      }
+      o0[c] = a0;
+      o1[c] = a1;
+      o2[c] = a2;
+      o3[c] = a3;
+    }
+  }
+
+  for (; f0 < num_frames; ++f0)
+  {
+    float* of = out_ptr + static_cast<size_t>(f0) * channels;
+    int c = 0;
+    for (; c + 4 <= channels; c += 4)
+    {
+      float32x4_t a = first_chunk ? (has_bias ? vld1q_f32(bias_ptr + c) : vdupq_n_f32(0.0f)) : vld1q_f32(of + c);
+      for (int k = 0; k < num_taps; ++k)
+      {
+        const float32x4_t w = vld1q_f32(w_ptrs[k] + c);
+        const float* inp = in_ptrs[k] + static_cast<size_t>(f0) * channels + c;
+        a = vfmaq_f32(a, w, vld1q_f32(inp));
+      }
+      vst1q_f32(of + c, a);
+    }
+    for (; c < channels; ++c)
+    {
+      float a = first_chunk ? (has_bias ? bias_ptr[c] : 0.0f) : of[c];
+      for (int k = 0; k < num_taps; ++k)
+        a += w_ptrs[k][c] * in_ptrs[k][static_cast<size_t>(f0) * channels + c];
+      of[c] = a;
+    }
+  }
+}
+
+// 16 output channels x 4 frames NEON register-blocked microkernel across all taps.
+inline void conv1d_strip16_4f_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                                   float* NAM_RESTRICT out_ptr, const int out_ch, const int in_ch, const int o0,
+                                   const int i_base, const int in_per_group, const int f0, const int num_taps,
+                                   const bool first_chunk)
+{
+  float* out0 = out_ptr + static_cast<size_t>(f0) * out_ch + o0;
+  float* out1 = out0 + out_ch;
+  float* out2 = out1 + out_ch;
+  float* out3 = out2 + out_ch;
+
+  float32x4_t a00, a01, a02, a03;
+  float32x4_t a10, a11, a12, a13;
+  float32x4_t a20, a21, a22, a23;
+  float32x4_t a30, a31, a32, a33;
+
+  if (first_chunk)
+  {
+    const bool has_bias = (bias_ptr != nullptr);
+    const float32x4_t b0 = has_bias ? vld1q_f32(bias_ptr + o0) : vdupq_n_f32(0.0f);
+    const float32x4_t b1 = has_bias ? vld1q_f32(bias_ptr + o0 + 4) : vdupq_n_f32(0.0f);
+    const float32x4_t b2 = has_bias ? vld1q_f32(bias_ptr + o0 + 8) : vdupq_n_f32(0.0f);
+    const float32x4_t b3 = has_bias ? vld1q_f32(bias_ptr + o0 + 12) : vdupq_n_f32(0.0f);
+    a00 = a10 = a20 = a30 = b0;
+    a01 = a11 = a21 = a31 = b1;
+    a02 = a12 = a22 = a32 = b2;
+    a03 = a13 = a23 = a33 = b3;
+  }
+  else
+  {
+    a00 = vld1q_f32(out0);
+    a01 = vld1q_f32(out0 + 4);
+    a02 = vld1q_f32(out0 + 8);
+    a03 = vld1q_f32(out0 + 12);
+    a10 = vld1q_f32(out1);
+    a11 = vld1q_f32(out1 + 4);
+    a12 = vld1q_f32(out1 + 8);
+    a13 = vld1q_f32(out1 + 12);
+    a20 = vld1q_f32(out2);
+    a21 = vld1q_f32(out2 + 4);
+    a22 = vld1q_f32(out2 + 8);
+    a23 = vld1q_f32(out2 + 12);
+    a30 = vld1q_f32(out3);
+    a31 = vld1q_f32(out3 + 4);
+    a32 = vld1q_f32(out3 + 8);
+    a33 = vld1q_f32(out3 + 12);
+  }
+
+  for (int k = 0; k < num_taps; ++k)
+  {
+    const float* wk = w_ptrs[k] + static_cast<size_t>(i_base) * out_ch + o0;
+    const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch + i_base;
+    const float* x1 = x0 + in_ch;
+    const float* x2 = x1 + in_ch;
+    const float* x3 = x2 + in_ch;
+
+    int j = 0;
+    for (; j + 4 <= in_per_group; j += 4)
+    {
+      const float32x4_t xv0 = vld1q_f32(x0 + j);
+      const float32x4_t xv1 = vld1q_f32(x1 + j);
+      const float32x4_t xv2 = vld1q_f32(x2 + j);
+      const float32x4_t xv3 = vld1q_f32(x3 + j);
+
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+#define NAM_CONV1D_MAC16_LANE(LANE)                                     \
+  do                                                                    \
+  {                                                                     \
+    const float32x4_t w0 = vld1q_f32(wj);                               \
+    const float32x4_t w1 = vld1q_f32(wj + 4);                           \
+    const float32x4_t w2 = vld1q_f32(wj + 8);                           \
+    const float32x4_t w3 = vld1q_f32(wj + 12);                          \
+    a00 = vfmaq_laneq_f32(a00, w0, xv0, LANE);                          \
+    a01 = vfmaq_laneq_f32(a01, w1, xv0, LANE);                          \
+    a02 = vfmaq_laneq_f32(a02, w2, xv0, LANE);                          \
+    a03 = vfmaq_laneq_f32(a03, w3, xv0, LANE);                          \
+    a10 = vfmaq_laneq_f32(a10, w0, xv1, LANE);                          \
+    a11 = vfmaq_laneq_f32(a11, w1, xv1, LANE);                          \
+    a12 = vfmaq_laneq_f32(a12, w2, xv1, LANE);                          \
+    a13 = vfmaq_laneq_f32(a13, w3, xv1, LANE);                          \
+    a20 = vfmaq_laneq_f32(a20, w0, xv2, LANE);                          \
+    a21 = vfmaq_laneq_f32(a21, w1, xv2, LANE);                          \
+    a22 = vfmaq_laneq_f32(a22, w2, xv2, LANE);                          \
+    a23 = vfmaq_laneq_f32(a23, w3, xv2, LANE);                          \
+    a30 = vfmaq_laneq_f32(a30, w0, xv3, LANE);                          \
+    a31 = vfmaq_laneq_f32(a31, w1, xv3, LANE);                          \
+    a32 = vfmaq_laneq_f32(a32, w2, xv3, LANE);                          \
+    a33 = vfmaq_laneq_f32(a33, w3, xv3, LANE);                          \
+    wj += out_ch;                                                       \
+  } while (0)
+      NAM_CONV1D_MAC16_LANE(0);
+      NAM_CONV1D_MAC16_LANE(1);
+      NAM_CONV1D_MAC16_LANE(2);
+      NAM_CONV1D_MAC16_LANE(3);
+#undef NAM_CONV1D_MAC16_LANE
+    }
+    for (; j < in_per_group; ++j)
+    {
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+      const float32x4_t w0 = vld1q_f32(wj);
+      const float32x4_t w1 = vld1q_f32(wj + 4);
+      const float32x4_t w2 = vld1q_f32(wj + 8);
+      const float32x4_t w3 = vld1q_f32(wj + 12);
+      const float s0 = x0[j], s1 = x1[j], s2 = x2[j], s3 = x3[j];
+      a00 = vfmaq_n_f32(a00, w0, s0);
+      a01 = vfmaq_n_f32(a01, w1, s0);
+      a02 = vfmaq_n_f32(a02, w2, s0);
+      a03 = vfmaq_n_f32(a03, w3, s0);
+      a10 = vfmaq_n_f32(a10, w0, s1);
+      a11 = vfmaq_n_f32(a11, w1, s1);
+      a12 = vfmaq_n_f32(a12, w2, s1);
+      a13 = vfmaq_n_f32(a13, w3, s1);
+      a20 = vfmaq_n_f32(a20, w0, s2);
+      a21 = vfmaq_n_f32(a21, w1, s2);
+      a22 = vfmaq_n_f32(a22, w2, s2);
+      a23 = vfmaq_n_f32(a23, w3, s2);
+      a30 = vfmaq_n_f32(a30, w0, s3);
+      a31 = vfmaq_n_f32(a31, w1, s3);
+      a32 = vfmaq_n_f32(a32, w2, s3);
+      a33 = vfmaq_n_f32(a33, w3, s3);
+    }
+  }
+
+  vst1q_f32(out0, a00);
+  vst1q_f32(out0 + 4, a01);
+  vst1q_f32(out0 + 8, a02);
+  vst1q_f32(out0 + 12, a03);
+  vst1q_f32(out1, a10);
+  vst1q_f32(out1 + 4, a11);
+  vst1q_f32(out1 + 8, a12);
+  vst1q_f32(out1 + 12, a13);
+  vst1q_f32(out2, a20);
+  vst1q_f32(out2 + 4, a21);
+  vst1q_f32(out2 + 8, a22);
+  vst1q_f32(out2 + 12, a23);
+  vst1q_f32(out3, a30);
+  vst1q_f32(out3 + 4, a31);
+  vst1q_f32(out3 + 8, a32);
+  vst1q_f32(out3 + 12, a33);
+}
+
+// 8 output channels x 4 frames NEON register-blocked microkernel across all taps.
+inline void conv1d_strip8_4f_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                                  float* NAM_RESTRICT out_ptr, const int out_ch, const int in_ch, const int o0,
+                                  const int i_base, const int in_per_group, const int f0, const int num_taps,
+                                  const bool first_chunk)
+{
+  float* out0 = out_ptr + static_cast<size_t>(f0) * out_ch + o0;
+  float* out1 = out0 + out_ch;
+  float* out2 = out1 + out_ch;
+  float* out3 = out2 + out_ch;
+
+  float32x4_t a00, a01, a10, a11, a20, a21, a30, a31;
+  if (first_chunk)
+  {
+    const bool has_bias = (bias_ptr != nullptr);
+    const float32x4_t b0 = has_bias ? vld1q_f32(bias_ptr + o0) : vdupq_n_f32(0.0f);
+    const float32x4_t b1 = has_bias ? vld1q_f32(bias_ptr + o0 + 4) : vdupq_n_f32(0.0f);
+    a00 = a10 = a20 = a30 = b0;
+    a01 = a11 = a21 = a31 = b1;
+  }
+  else
+  {
+    a00 = vld1q_f32(out0);
+    a01 = vld1q_f32(out0 + 4);
+    a10 = vld1q_f32(out1);
+    a11 = vld1q_f32(out1 + 4);
+    a20 = vld1q_f32(out2);
+    a21 = vld1q_f32(out2 + 4);
+    a30 = vld1q_f32(out3);
+    a31 = vld1q_f32(out3 + 4);
+  }
+
+  for (int k = 0; k < num_taps; ++k)
+  {
+    const float* wk = w_ptrs[k] + static_cast<size_t>(i_base) * out_ch + o0;
+    const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch + i_base;
+    const float* x1 = x0 + in_ch;
+    const float* x2 = x1 + in_ch;
+    const float* x3 = x2 + in_ch;
+
+    int j = 0;
+    for (; j + 4 <= in_per_group; j += 4)
+    {
+      const float32x4_t xv0 = vld1q_f32(x0 + j);
+      const float32x4_t xv1 = vld1q_f32(x1 + j);
+      const float32x4_t xv2 = vld1q_f32(x2 + j);
+      const float32x4_t xv3 = vld1q_f32(x3 + j);
+
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+#define NAM_CONV1D_MAC8_LANE(LANE)                                      \
+  do                                                                    \
+  {                                                                     \
+    const float32x4_t w0 = vld1q_f32(wj);                               \
+    const float32x4_t w1 = vld1q_f32(wj + 4);                           \
+    a00 = vfmaq_laneq_f32(a00, w0, xv0, LANE);                          \
+    a01 = vfmaq_laneq_f32(a01, w1, xv0, LANE);                          \
+    a10 = vfmaq_laneq_f32(a10, w0, xv1, LANE);                          \
+    a11 = vfmaq_laneq_f32(a11, w1, xv1, LANE);                          \
+    a20 = vfmaq_laneq_f32(a20, w0, xv2, LANE);                          \
+    a21 = vfmaq_laneq_f32(a21, w1, xv2, LANE);                          \
+    a30 = vfmaq_laneq_f32(a30, w0, xv3, LANE);                          \
+    a31 = vfmaq_laneq_f32(a31, w1, xv3, LANE);                          \
+    wj += out_ch;                                                       \
+  } while (0)
+      NAM_CONV1D_MAC8_LANE(0);
+      NAM_CONV1D_MAC8_LANE(1);
+      NAM_CONV1D_MAC8_LANE(2);
+      NAM_CONV1D_MAC8_LANE(3);
+#undef NAM_CONV1D_MAC8_LANE
+    }
+    for (; j < in_per_group; ++j)
+    {
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+      const float32x4_t w0 = vld1q_f32(wj);
+      const float32x4_t w1 = vld1q_f32(wj + 4);
+      const float s0 = x0[j], s1 = x1[j], s2 = x2[j], s3 = x3[j];
+      a00 = vfmaq_n_f32(a00, w0, s0);
+      a01 = vfmaq_n_f32(a01, w1, s0);
+      a10 = vfmaq_n_f32(a10, w0, s1);
+      a11 = vfmaq_n_f32(a11, w1, s1);
+      a20 = vfmaq_n_f32(a20, w0, s2);
+      a21 = vfmaq_n_f32(a21, w1, s2);
+      a30 = vfmaq_n_f32(a30, w0, s3);
+      a31 = vfmaq_n_f32(a31, w1, s3);
+    }
+  }
+
+  vst1q_f32(out0, a00);
+  vst1q_f32(out0 + 4, a01);
+  vst1q_f32(out1, a10);
+  vst1q_f32(out1 + 4, a11);
+  vst1q_f32(out2, a20);
+  vst1q_f32(out2 + 4, a21);
+  vst1q_f32(out3, a30);
+  vst1q_f32(out3 + 4, a31);
+}
+
+// 4 output channels x 4 frames NEON register-blocked microkernel across all taps.
+inline void conv1d_strip4_4f_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                                  float* NAM_RESTRICT out_ptr, const int out_ch, const int in_ch, const int o0,
+                                  const int i_base, const int in_per_group, const int f0, const int num_taps,
+                                  const bool first_chunk)
+{
+  float* out0 = out_ptr + static_cast<size_t>(f0) * out_ch + o0;
+  float* out1 = out0 + out_ch;
+  float* out2 = out1 + out_ch;
+  float* out3 = out2 + out_ch;
+
+  float32x4_t a0, a1, a2, a3;
+  if (first_chunk)
+  {
+    const float32x4_t b0 = (bias_ptr != nullptr) ? vld1q_f32(bias_ptr + o0) : vdupq_n_f32(0.0f);
+    a0 = a1 = a2 = a3 = b0;
+  }
+  else
+  {
+    a0 = vld1q_f32(out0);
+    a1 = vld1q_f32(out1);
+    a2 = vld1q_f32(out2);
+    a3 = vld1q_f32(out3);
+  }
+
+  for (int k = 0; k < num_taps; ++k)
+  {
+    const float* wk = w_ptrs[k] + static_cast<size_t>(i_base) * out_ch + o0;
+    const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch + i_base;
+    const float* x1 = x0 + in_ch;
+    const float* x2 = x1 + in_ch;
+    const float* x3 = x2 + in_ch;
+
+    int j = 0;
+    for (; j + 4 <= in_per_group; j += 4)
+    {
+      const float32x4_t xv0 = vld1q_f32(x0 + j);
+      const float32x4_t xv1 = vld1q_f32(x1 + j);
+      const float32x4_t xv2 = vld1q_f32(x2 + j);
+      const float32x4_t xv3 = vld1q_f32(x3 + j);
+
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+#define NAM_CONV1D_MAC4_LANE(LANE)                                      \
+  do                                                                    \
+  {                                                                     \
+    const float32x4_t w0 = vld1q_f32(wj);                               \
+    a0 = vfmaq_laneq_f32(a0, w0, xv0, LANE);                            \
+    a1 = vfmaq_laneq_f32(a1, w0, xv1, LANE);                            \
+    a2 = vfmaq_laneq_f32(a2, w0, xv2, LANE);                            \
+    a3 = vfmaq_laneq_f32(a3, w0, xv3, LANE);                            \
+    wj += out_ch;                                                       \
+  } while (0)
+      NAM_CONV1D_MAC4_LANE(0);
+      NAM_CONV1D_MAC4_LANE(1);
+      NAM_CONV1D_MAC4_LANE(2);
+      NAM_CONV1D_MAC4_LANE(3);
+#undef NAM_CONV1D_MAC4_LANE
+    }
+    for (; j < in_per_group; ++j)
+    {
+      const float32x4_t w0 = vld1q_f32(wk + static_cast<size_t>(j) * out_ch);
+      a0 = vfmaq_n_f32(a0, w0, x0[j]);
+      a1 = vfmaq_n_f32(a1, w0, x1[j]);
+      a2 = vfmaq_n_f32(a2, w0, x2[j]);
+      a3 = vfmaq_n_f32(a3, w0, x3[j]);
+    }
+  }
+
+  vst1q_f32(out0, a0);
+  vst1q_f32(out1, a1);
+  vst1q_f32(out2, a2);
+  vst1q_f32(out3, a3);
+}
+
+// Single-frame strip helpers for num_frames % 4 tail.
+inline void conv1d_strip8_1f_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                                  float* NAM_RESTRICT out_ptr, const int out_ch, const int in_ch, const int o0,
+                                  const int i_base, const int in_per_group, const int f0, const int num_taps,
+                                  const bool first_chunk)
+{
+  float* out0 = out_ptr + static_cast<size_t>(f0) * out_ch + o0;
+  float32x4_t a0, a1;
+  if (first_chunk)
+  {
+    const bool has_bias = (bias_ptr != nullptr);
+    a0 = has_bias ? vld1q_f32(bias_ptr + o0) : vdupq_n_f32(0.0f);
+    a1 = has_bias ? vld1q_f32(bias_ptr + o0 + 4) : vdupq_n_f32(0.0f);
+  }
+  else
+  {
+    a0 = vld1q_f32(out0);
+    a1 = vld1q_f32(out0 + 4);
+  }
+  for (int k = 0; k < num_taps; ++k)
+  {
+    const float* wk = w_ptrs[k] + static_cast<size_t>(i_base) * out_ch + o0;
+    const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch + i_base;
+    int j = 0;
+    for (; j + 4 <= in_per_group; j += 4)
+    {
+      const float32x4_t xv = vld1q_f32(x0 + j);
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 0);
+      a1 = vfmaq_laneq_f32(a1, vld1q_f32(wj + 4), xv, 0);
+      wj += out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 1);
+      a1 = vfmaq_laneq_f32(a1, vld1q_f32(wj + 4), xv, 1);
+      wj += out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 2);
+      a1 = vfmaq_laneq_f32(a1, vld1q_f32(wj + 4), xv, 2);
+      wj += out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 3);
+      a1 = vfmaq_laneq_f32(a1, vld1q_f32(wj + 4), xv, 3);
+    }
+    for (; j < in_per_group; ++j)
+    {
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+      const float s = x0[j];
+      a0 = vfmaq_n_f32(a0, vld1q_f32(wj), s);
+      a1 = vfmaq_n_f32(a1, vld1q_f32(wj + 4), s);
+    }
+  }
+  vst1q_f32(out0, a0);
+  vst1q_f32(out0 + 4, a1);
+}
+
+inline void conv1d_strip4_1f_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                                  float* NAM_RESTRICT out_ptr, const int out_ch, const int in_ch, const int o0,
+                                  const int i_base, const int in_per_group, const int f0, const int num_taps,
+                                  const bool first_chunk)
+{
+  float* out0 = out_ptr + static_cast<size_t>(f0) * out_ch + o0;
+  float32x4_t a0 =
+    first_chunk ? ((bias_ptr != nullptr) ? vld1q_f32(bias_ptr + o0) : vdupq_n_f32(0.0f)) : vld1q_f32(out0);
+  for (int k = 0; k < num_taps; ++k)
+  {
+    const float* wk = w_ptrs[k] + static_cast<size_t>(i_base) * out_ch + o0;
+    const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch + i_base;
+    int j = 0;
+    for (; j + 4 <= in_per_group; j += 4)
+    {
+      const float32x4_t xv = vld1q_f32(x0 + j);
+      const float* wj = wk + static_cast<size_t>(j) * out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 0);
+      wj += out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 1);
+      wj += out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 2);
+      wj += out_ch;
+      a0 = vfmaq_laneq_f32(a0, vld1q_f32(wj), xv, 3);
+    }
+    for (; j < in_per_group; ++j)
+      a0 = vfmaq_n_f32(a0, vld1q_f32(wk + static_cast<size_t>(j) * out_ch), x0[j]);
+  }
+  vst1q_f32(out0, a0);
+}
+
+// Fast path for out_ch == 1 (e.g. WaveNet head rechannel Conv1D: in_ch -> 1, K=16).
+// When out_ch == 1, column-major weight[k] is contiguous along in_ch!
+void conv1d_out1_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                      float* NAM_RESTRICT out_ptr, const int in_ch, const int num_frames, const int num_taps,
+                      const bool first_chunk)
+{
+  const float bias_val = (first_chunk && bias_ptr != nullptr) ? bias_ptr[0] : 0.0f;
+  int f0 = 0;
+  for (; f0 + 4 <= num_frames; f0 += 4)
+  {
+    float32x4_t v0 = vdupq_n_f32(0.0f);
+    float32x4_t v1 = vdupq_n_f32(0.0f);
+    float32x4_t v2 = vdupq_n_f32(0.0f);
+    float32x4_t v3 = vdupq_n_f32(0.0f);
+    float s0 = first_chunk ? bias_val : out_ptr[f0];
+    float s1 = first_chunk ? bias_val : out_ptr[f0 + 1];
+    float s2 = first_chunk ? bias_val : out_ptr[f0 + 2];
+    float s3 = first_chunk ? bias_val : out_ptr[f0 + 3];
+
+    for (int k = 0; k < num_taps; ++k)
+    {
+      const float* wk = w_ptrs[k];
+      const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch;
+      const float* x1 = x0 + in_ch;
+      const float* x2 = x1 + in_ch;
+      const float* x3 = x2 + in_ch;
+      int j = 0;
+      for (; j + 4 <= in_ch; j += 4)
+      {
+        const float32x4_t w = vld1q_f32(wk + j);
+        v0 = vfmaq_f32(v0, w, vld1q_f32(x0 + j));
+        v1 = vfmaq_f32(v1, w, vld1q_f32(x1 + j));
+        v2 = vfmaq_f32(v2, w, vld1q_f32(x2 + j));
+        v3 = vfmaq_f32(v3, w, vld1q_f32(x3 + j));
+      }
+      for (; j < in_ch; ++j)
+      {
+        const float w = wk[j];
+        s0 += w * x0[j];
+        s1 += w * x1[j];
+        s2 += w * x2[j];
+        s3 += w * x3[j];
+      }
+    }
+    out_ptr[f0] = s0 + vaddvq_f32(v0);
+    out_ptr[f0 + 1] = s1 + vaddvq_f32(v1);
+    out_ptr[f0 + 2] = s2 + vaddvq_f32(v2);
+    out_ptr[f0 + 3] = s3 + vaddvq_f32(v3);
+  }
+  for (; f0 < num_frames; ++f0)
+  {
+    float32x4_t v = vdupq_n_f32(0.0f);
+    float s = first_chunk ? bias_val : out_ptr[f0];
+    for (int k = 0; k < num_taps; ++k)
+    {
+      const float* wk = w_ptrs[k];
+      const float* x = in_ptrs[k] + static_cast<size_t>(f0) * in_ch;
+      int j = 0;
+      for (; j + 4 <= in_ch; j += 4)
+        v = vfmaq_f32(v, vld1q_f32(wk + j), vld1q_f32(x + j));
+      for (; j < in_ch; ++j)
+        s += wk[j] * x[j];
+    }
+    out_ptr[f0] = s + vaddvq_f32(v);
+  }
+}
+
+// Fast path for out_ch == 3 && in_ch == 3 using NEON vld3q/vst3q deinterleave
+// across 4 frames (works for any kernel_size, e.g. K=3, K=6, K=15).
+void conv1d_3x3_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                     float* NAM_RESTRICT out_ptr, const int num_frames, const int num_taps, const bool first_chunk)
+{
+  const bool has_bias = first_chunk && (bias_ptr != nullptr);
+  const float32x4_t b0 = has_bias ? vdupq_n_f32(bias_ptr[0]) : vdupq_n_f32(0.0f);
+  const float32x4_t b1 = has_bias ? vdupq_n_f32(bias_ptr[1]) : vdupq_n_f32(0.0f);
+  const float32x4_t b2 = has_bias ? vdupq_n_f32(bias_ptr[2]) : vdupq_n_f32(0.0f);
+
+  int f0 = 0;
+  for (; f0 + 4 <= num_frames; f0 += 4)
+  {
+    float* dst = out_ptr + static_cast<size_t>(f0) * 3;
+    float32x4_t o0, o1, o2;
+    if (first_chunk)
+    {
+      o0 = b0;
+      o1 = b1;
+      o2 = b2;
+    }
+    else
+    {
+      const float32x4x3_t prev = vld3q_f32(dst);
+      o0 = prev.val[0];
+      o1 = prev.val[1];
+      o2 = prev.val[2];
+    }
+
+    for (int k = 0; k < num_taps; ++k)
+    {
+      const float* wk = w_ptrs[k];
+      const float32x4x3_t x = vld3q_f32(in_ptrs[k] + static_cast<size_t>(f0) * 3);
+      o0 = vfmaq_n_f32(o0, x.val[0], wk[0]);
+      o1 = vfmaq_n_f32(o1, x.val[0], wk[1]);
+      o2 = vfmaq_n_f32(o2, x.val[0], wk[2]);
+      o0 = vfmaq_n_f32(o0, x.val[1], wk[3]);
+      o1 = vfmaq_n_f32(o1, x.val[1], wk[4]);
+      o2 = vfmaq_n_f32(o2, x.val[1], wk[5]);
+      o0 = vfmaq_n_f32(o0, x.val[2], wk[6]);
+      o1 = vfmaq_n_f32(o1, x.val[2], wk[7]);
+      o2 = vfmaq_n_f32(o2, x.val[2], wk[8]);
+    }
+
+    float32x4x3_t res;
+    res.val[0] = o0;
+    res.val[1] = o1;
+    res.val[2] = o2;
+    vst3q_f32(dst, res);
+  }
+
+  for (; f0 < num_frames; ++f0)
+  {
+    float* dst = out_ptr + static_cast<size_t>(f0) * 3;
+    float o0 = first_chunk ? (has_bias ? bias_ptr[0] : 0.0f) : dst[0];
+    float o1 = first_chunk ? (has_bias ? bias_ptr[1] : 0.0f) : dst[1];
+    float o2 = first_chunk ? (has_bias ? bias_ptr[2] : 0.0f) : dst[2];
+    for (int k = 0; k < num_taps; ++k)
+    {
+      const float* wk = w_ptrs[k];
+      const float* x = in_ptrs[k] + static_cast<size_t>(f0) * 3;
+      o0 += wk[0] * x[0] + wk[3] * x[1] + wk[6] * x[2];
+      o1 += wk[1] * x[0] + wk[4] * x[1] + wk[7] * x[2];
+      o2 += wk[2] * x[0] + wk[5] * x[1] + wk[8] * x[2];
+    }
+    dst[0] = o0;
+    dst[1] = o1;
+    dst[2] = o2;
+  }
+}
+
+// Fast path for out_ch == 4 && in_ch == 4 && num_taps == 3:
+// hoists all 12 NEON weight vectors into registers outside the frame loop.
+void conv1d_4x4_k3_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                        float* NAM_RESTRICT out_ptr, const int num_frames)
+{
+  const float32x4_t b0 = (bias_ptr != nullptr) ? vld1q_f32(bias_ptr) : vdupq_n_f32(0.0f);
+  const float* w0 = w_ptrs[0];
+  const float* w1 = w_ptrs[1];
+  const float* w2 = w_ptrs[2];
+
+  const float32x4_t w0_0 = vld1q_f32(w0), w0_1 = vld1q_f32(w0 + 4);
+  const float32x4_t w0_2 = vld1q_f32(w0 + 8), w0_3 = vld1q_f32(w0 + 12);
+  const float32x4_t w1_0 = vld1q_f32(w1), w1_1 = vld1q_f32(w1 + 4);
+  const float32x4_t w1_2 = vld1q_f32(w1 + 8), w1_3 = vld1q_f32(w1 + 12);
+  const float32x4_t w2_0 = vld1q_f32(w2), w2_1 = vld1q_f32(w2 + 4);
+  const float32x4_t w2_2 = vld1q_f32(w2 + 8), w2_3 = vld1q_f32(w2 + 12);
+
+  const float* in0 = in_ptrs[0];
+  const float* in1 = in_ptrs[1];
+  const float* in2 = in_ptrs[2];
+
+  int f0 = 0;
+  for (; f0 + 4 <= num_frames; f0 += 4)
+  {
+    const size_t off = static_cast<size_t>(f0) * 4;
+    float32x4_t a0 = b0, a1 = b0, a2 = b0, a3 = b0;
+
+    const float32x4_t x00 = vld1q_f32(in0 + off);
+    const float32x4_t x01 = vld1q_f32(in0 + off + 4);
+    const float32x4_t x02 = vld1q_f32(in0 + off + 8);
+    const float32x4_t x03 = vld1q_f32(in0 + off + 12);
+    a0 = vfmaq_laneq_f32(a0, w0_0, x00, 0);
+    a1 = vfmaq_laneq_f32(a1, w0_0, x01, 0);
+    a2 = vfmaq_laneq_f32(a2, w0_0, x02, 0);
+    a3 = vfmaq_laneq_f32(a3, w0_0, x03, 0);
+    a0 = vfmaq_laneq_f32(a0, w0_1, x00, 1);
+    a1 = vfmaq_laneq_f32(a1, w0_1, x01, 1);
+    a2 = vfmaq_laneq_f32(a2, w0_1, x02, 1);
+    a3 = vfmaq_laneq_f32(a3, w0_1, x03, 1);
+    a0 = vfmaq_laneq_f32(a0, w0_2, x00, 2);
+    a1 = vfmaq_laneq_f32(a1, w0_2, x01, 2);
+    a2 = vfmaq_laneq_f32(a2, w0_2, x02, 2);
+    a3 = vfmaq_laneq_f32(a3, w0_2, x03, 2);
+    a0 = vfmaq_laneq_f32(a0, w0_3, x00, 3);
+    a1 = vfmaq_laneq_f32(a1, w0_3, x01, 3);
+    a2 = vfmaq_laneq_f32(a2, w0_3, x02, 3);
+    a3 = vfmaq_laneq_f32(a3, w0_3, x03, 3);
+
+    const float32x4_t x10 = vld1q_f32(in1 + off);
+    const float32x4_t x11 = vld1q_f32(in1 + off + 4);
+    const float32x4_t x12 = vld1q_f32(in1 + off + 8);
+    const float32x4_t x13 = vld1q_f32(in1 + off + 12);
+    a0 = vfmaq_laneq_f32(a0, w1_0, x10, 0);
+    a1 = vfmaq_laneq_f32(a1, w1_0, x11, 0);
+    a2 = vfmaq_laneq_f32(a2, w1_0, x12, 0);
+    a3 = vfmaq_laneq_f32(a3, w1_0, x13, 0);
+    a0 = vfmaq_laneq_f32(a0, w1_1, x10, 1);
+    a1 = vfmaq_laneq_f32(a1, w1_1, x11, 1);
+    a2 = vfmaq_laneq_f32(a2, w1_1, x12, 1);
+    a3 = vfmaq_laneq_f32(a3, w1_1, x13, 1);
+    a0 = vfmaq_laneq_f32(a0, w1_2, x10, 2);
+    a1 = vfmaq_laneq_f32(a1, w1_2, x11, 2);
+    a2 = vfmaq_laneq_f32(a2, w1_2, x12, 2);
+    a3 = vfmaq_laneq_f32(a3, w1_2, x13, 2);
+    a0 = vfmaq_laneq_f32(a0, w1_3, x10, 3);
+    a1 = vfmaq_laneq_f32(a1, w1_3, x11, 3);
+    a2 = vfmaq_laneq_f32(a2, w1_3, x12, 3);
+    a3 = vfmaq_laneq_f32(a3, w1_3, x13, 3);
+
+    const float32x4_t x20 = vld1q_f32(in2 + off);
+    const float32x4_t x21 = vld1q_f32(in2 + off + 4);
+    const float32x4_t x22 = vld1q_f32(in2 + off + 8);
+    const float32x4_t x23 = vld1q_f32(in2 + off + 12);
+    a0 = vfmaq_laneq_f32(a0, w2_0, x20, 0);
+    a1 = vfmaq_laneq_f32(a1, w2_0, x21, 0);
+    a2 = vfmaq_laneq_f32(a2, w2_0, x22, 0);
+    a3 = vfmaq_laneq_f32(a3, w2_0, x23, 0);
+    a0 = vfmaq_laneq_f32(a0, w2_1, x20, 1);
+    a1 = vfmaq_laneq_f32(a1, w2_1, x21, 1);
+    a2 = vfmaq_laneq_f32(a2, w2_1, x22, 1);
+    a3 = vfmaq_laneq_f32(a3, w2_1, x23, 1);
+    a0 = vfmaq_laneq_f32(a0, w2_2, x20, 2);
+    a1 = vfmaq_laneq_f32(a1, w2_2, x21, 2);
+    a2 = vfmaq_laneq_f32(a2, w2_2, x22, 2);
+    a3 = vfmaq_laneq_f32(a3, w2_2, x23, 2);
+    a0 = vfmaq_laneq_f32(a0, w2_3, x20, 3);
+    a1 = vfmaq_laneq_f32(a1, w2_3, x21, 3);
+    a2 = vfmaq_laneq_f32(a2, w2_3, x22, 3);
+    a3 = vfmaq_laneq_f32(a3, w2_3, x23, 3);
+
+    vst1q_f32(out_ptr + off, a0);
+    vst1q_f32(out_ptr + off + 4, a1);
+    vst1q_f32(out_ptr + off + 8, a2);
+    vst1q_f32(out_ptr + off + 12, a3);
+  }
+  for (; f0 < num_frames; ++f0)
+  {
+    const size_t off = static_cast<size_t>(f0) * 4;
+    float32x4_t a0 = b0;
+    const float32x4_t x0 = vld1q_f32(in0 + off);
+    const float32x4_t x1 = vld1q_f32(in1 + off);
+    const float32x4_t x2 = vld1q_f32(in2 + off);
+    a0 = vfmaq_laneq_f32(a0, w0_0, x0, 0);
+    a0 = vfmaq_laneq_f32(a0, w0_1, x0, 1);
+    a0 = vfmaq_laneq_f32(a0, w0_2, x0, 2);
+    a0 = vfmaq_laneq_f32(a0, w0_3, x0, 3);
+    a0 = vfmaq_laneq_f32(a0, w1_0, x1, 0);
+    a0 = vfmaq_laneq_f32(a0, w1_1, x1, 1);
+    a0 = vfmaq_laneq_f32(a0, w1_2, x1, 2);
+    a0 = vfmaq_laneq_f32(a0, w1_3, x1, 3);
+    a0 = vfmaq_laneq_f32(a0, w2_0, x2, 0);
+    a0 = vfmaq_laneq_f32(a0, w2_1, x2, 1);
+    a0 = vfmaq_laneq_f32(a0, w2_2, x2, 2);
+    a0 = vfmaq_laneq_f32(a0, w2_3, x2, 3);
+    vst1q_f32(out_ptr + off, a0);
+  }
+}
+
+// Tail output rows (1..3 remaining rows in a group), compile-time specialized
+// on RemRows so inner loops stay fully unrolled in registers across 4 frames.
+template <int RemRows>
+void conv1d_tail_rows_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                           float* NAM_RESTRICT out_ptr, const int out_ch, const int in_ch, const int o0,
+                           const int i_base, const int in_per_group, const int num_frames, const int num_taps,
+                           const bool first_chunk)
+{
+  const bool has_bias = first_chunk && (bias_ptr != nullptr);
+  int f0 = 0;
+  for (; f0 + 4 <= num_frames; f0 += 4)
+  {
+    float* out0 = out_ptr + static_cast<size_t>(f0) * out_ch + o0;
+    float* out1 = out0 + out_ch;
+    float* out2 = out1 + out_ch;
+    float* out3 = out2 + out_ch;
+
+    float a0[RemRows], a1[RemRows], a2[RemRows], a3[RemRows];
+    for (int r = 0; r < RemRows; ++r)
+    {
+      if (first_chunk)
+      {
+        const float init = has_bias ? bias_ptr[o0 + r] : 0.0f;
+        a0[r] = a1[r] = a2[r] = a3[r] = init;
+      }
+      else
+      {
+        a0[r] = out0[r];
+        a1[r] = out1[r];
+        a2[r] = out2[r];
+        a3[r] = out3[r];
+      }
+    }
+
+    for (int k = 0; k < num_taps; ++k)
+    {
+      const float* wk = w_ptrs[k] + static_cast<size_t>(i_base) * out_ch + o0;
+      const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch + i_base;
+      const float* x1 = x0 + in_ch;
+      const float* x2 = x1 + in_ch;
+      const float* x3 = x2 + in_ch;
+      for (int j = 0; j < in_per_group; ++j)
+      {
+        const float* wj = wk + static_cast<size_t>(j) * out_ch;
+        const float s0 = x0[j], s1 = x1[j], s2 = x2[j], s3 = x3[j];
+        for (int r = 0; r < RemRows; ++r)
+        {
+          const float wr = wj[r];
+          a0[r] += wr * s0;
+          a1[r] += wr * s1;
+          a2[r] += wr * s2;
+          a3[r] += wr * s3;
+        }
+      }
+    }
+
+    for (int r = 0; r < RemRows; ++r)
+    {
+      out0[r] = a0[r];
+      out1[r] = a1[r];
+      out2[r] = a2[r];
+      out3[r] = a3[r];
+    }
+  }
+  for (; f0 < num_frames; ++f0)
+  {
+    float* out0 = out_ptr + static_cast<size_t>(f0) * out_ch + o0;
+    float a0[RemRows];
+    for (int r = 0; r < RemRows; ++r)
+      a0[r] = first_chunk ? (has_bias ? bias_ptr[o0 + r] : 0.0f) : out0[r];
+    for (int k = 0; k < num_taps; ++k)
+    {
+      const float* wk = w_ptrs[k] + static_cast<size_t>(i_base) * out_ch + o0;
+      const float* x0 = in_ptrs[k] + static_cast<size_t>(f0) * in_ch + i_base;
+      for (int j = 0; j < in_per_group; ++j)
+      {
+        const float* wj = wk + static_cast<size_t>(j) * out_ch;
+        const float s0 = x0[j];
+        for (int r = 0; r < RemRows; ++r)
+          a0[r] += wj[r] * s0;
+      }
+    }
+    for (int r = 0; r < RemRows; ++r)
+      out0[r] = a0[r];
+  }
+}
+
+void conv1d_dense_or_grouped_neon(const float* const* in_ptrs, const float* const* w_ptrs, const float* bias_ptr,
+                                  float* NAM_RESTRICT out_ptr, const int out_ch, const int in_ch, const int num_groups,
+                                  const int num_frames, const int num_taps, const bool first_chunk)
+{
+  if (num_groups == 1)
+  {
+    if (out_ch == 1)
+    {
+      conv1d_out1_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, in_ch, num_frames, num_taps, first_chunk);
+      return;
+    }
+    if (out_ch == 3 && in_ch == 3)
+    {
+      conv1d_3x3_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, num_frames, num_taps, first_chunk);
+      return;
+    }
+    if (out_ch == 4 && in_ch == 4 && num_taps == 3 && first_chunk)
+    {
+      conv1d_4x4_k3_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, num_frames);
+      return;
+    }
+  }
+
+  const int out_per_group = out_ch / num_groups;
+  const int in_per_group = in_ch / num_groups;
+
+  for (int g = 0; g < num_groups; ++g)
+  {
+    const int o_base = g * out_per_group;
+    const int i_base = g * in_per_group;
+    int o = 0;
+
+    for (; o + 16 <= out_per_group; o += 16)
+    {
+      const int o0 = o_base + o;
+      int f0 = 0;
+      for (; f0 + 4 <= num_frames; f0 += 4)
+      {
+        conv1d_strip16_4f_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o0, i_base, in_per_group, f0,
+                               num_taps, first_chunk);
+      }
+      for (; f0 < num_frames; ++f0)
+      {
+        conv1d_strip8_1f_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o0, i_base, in_per_group, f0, num_taps,
+                              first_chunk);
+        conv1d_strip8_1f_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o0 + 8, i_base, in_per_group, f0,
+                              num_taps, first_chunk);
+      }
+    }
+
+    for (; o + 8 <= out_per_group; o += 8)
+    {
+      const int o0 = o_base + o;
+      int f0 = 0;
+      for (; f0 + 4 <= num_frames; f0 += 4)
+      {
+        conv1d_strip8_4f_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o0, i_base, in_per_group, f0, num_taps,
+                              first_chunk);
+      }
+      for (; f0 < num_frames; ++f0)
+      {
+        conv1d_strip8_1f_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o0, i_base, in_per_group, f0, num_taps,
+                              first_chunk);
+      }
+    }
+
+    for (; o + 4 <= out_per_group; o += 4)
+    {
+      const int o0 = o_base + o;
+      int f0 = 0;
+      for (; f0 + 4 <= num_frames; f0 += 4)
+      {
+        conv1d_strip4_4f_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o0, i_base, in_per_group, f0, num_taps,
+                              first_chunk);
+      }
+      for (; f0 < num_frames; ++f0)
+      {
+        conv1d_strip4_1f_neon(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o0, i_base, in_per_group, f0, num_taps,
+                              first_chunk);
+      }
+    }
+
+    const int rem = out_per_group - o;
+    if (rem == 1)
+    {
+      conv1d_tail_rows_neon<1>(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o_base + o, i_base, in_per_group,
+                               num_frames, num_taps, first_chunk);
+    }
+    else if (rem == 2)
+    {
+      conv1d_tail_rows_neon<2>(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o_base + o, i_base, in_per_group,
+                               num_frames, num_taps, first_chunk);
+    }
+    else if (rem == 3)
+    {
+      conv1d_tail_rows_neon<3>(in_ptrs, w_ptrs, bias_ptr, out_ptr, out_ch, in_ch, o_base + o, i_base, in_per_group,
+                               num_frames, num_taps, first_chunk);
+    }
+  }
+}
+
+} // namespace
+#endif // NAM_CONV1D_NEON
 
 namespace nam
 {
@@ -169,6 +1146,73 @@ void Conv1D::Process(const Eigen::MatrixXf& input, const int num_frames)
 {
   // Write input to ring buffer
   _input_buffer.Write(input, num_frames);
+
+#if NAM_CONV1D_NEON
+  if (num_frames <= 0)
+  {
+    _input_buffer.Advance(num_frames);
+    return;
+  }
+
+  const float* bias_ptr = (this->_bias.size() > 0) ? this->_bias.data() : nullptr;
+  float* NAM_RESTRICT output_ptr = _output.data();
+
+  if (this->_is_depthwise)
+  {
+    const size_t kernel_size = this->_depthwise_weight.size();
+    if (kernel_size == 0)
+    {
+      if (bias_ptr != nullptr)
+        _output.leftCols(num_frames).colwise() = this->_bias;
+      else
+        _output.leftCols(num_frames).setZero();
+    }
+    else
+    {
+      for (size_t k0 = 0; k0 < kernel_size; k0 += kNeonMaxTapChunk)
+      {
+        const int chunk_taps = static_cast<int>(std::min(static_cast<size_t>(kNeonMaxTapChunk), kernel_size - k0));
+        const float* in_ptrs[kNeonMaxTapChunk];
+        const float* w_ptrs[kNeonMaxTapChunk];
+        for (int t = 0; t < chunk_taps; ++t)
+        {
+          const size_t k = k0 + static_cast<size_t>(t);
+          const long offset = this->_dilation * (static_cast<long>(k) + 1 - static_cast<long>(kernel_size));
+          in_ptrs[t] = _input_buffer.Read(num_frames, -offset).data();
+          w_ptrs[t] = this->_depthwise_weight[k].data();
+        }
+        conv1d_depthwise_neon(in_ptrs, w_ptrs, bias_ptr, output_ptr, this->_channels, num_frames, chunk_taps,
+                              k0 == 0);
+      }
+    }
+    _input_buffer.Advance(num_frames);
+    return;
+  }
+
+  const size_t kernel_size = this->_weight.size();
+  const int out_ch = static_cast<int>(get_out_channels());
+  const int in_ch = static_cast<int>(get_in_channels());
+  if (kernel_size > 0 && out_ch > 0 && in_ch > 0)
+  {
+    for (size_t k0 = 0; k0 < kernel_size; k0 += kNeonMaxTapChunk)
+    {
+      const int chunk_taps = static_cast<int>(std::min(static_cast<size_t>(kNeonMaxTapChunk), kernel_size - k0));
+      const float* in_ptrs[kNeonMaxTapChunk];
+      const float* w_ptrs[kNeonMaxTapChunk];
+      for (int t = 0; t < chunk_taps; ++t)
+      {
+        const size_t k = k0 + static_cast<size_t>(t);
+        const long offset = this->_dilation * (static_cast<long>(k) + 1 - static_cast<long>(kernel_size));
+        in_ptrs[t] = _input_buffer.Read(num_frames, -offset).data();
+        w_ptrs[t] = this->_weight[k].data();
+      }
+      conv1d_dense_or_grouped_neon(in_ptrs, w_ptrs, bias_ptr, output_ptr, out_ch, in_ch, this->_num_groups, num_frames,
+                                   chunk_taps, k0 == 0);
+    }
+    _input_buffer.Advance(num_frames);
+    return;
+  }
+#endif
 
   // Note: setZero is deferred - only called for paths that need it (those using +=)
   // Fused kernel paths use direct assignment (=) and skip setZero
