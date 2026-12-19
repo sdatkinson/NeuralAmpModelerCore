@@ -132,44 +132,58 @@ void verify_config_version(const std::string versionStr)
 
 std::vector<float> GetWeights(nlohmann::json const& j)
 {
-  auto it = j.find("weights");
-  if (it != j.end())
-  {
-    return *it;
-  }
-  else
+  const auto it = j.find("weights");
+  if (it == j.end())
     throw std::runtime_error("Corrupted model file is missing weights.");
+
+  // Iterate the underlying array directly, keeping JSON's numeric conversions and type errors.
+  const auto* values = it->get_ptr<const nlohmann::json::array_t*>();
+  if (!values)
+    return it->get<std::vector<float>>();
+  std::vector<float> weights;
+  weights.reserve(values->size());
+  for (const auto& value : *values)
+    weights.push_back(value.get<float>());
+  return weights;
 }
 
-void populate_dsp_data(const nlohmann::json& config, dspData& returnedConfig)
+namespace
 {
-  verify_config_version(config["version"].get<std::string>());
 
-  nlohmann::json config_json = config["config"];
-  std::vector<float> weights = GetWeights(config);
-
-  returnedConfig.version = config["version"].get<std::string>();
-  returnedConfig.architecture = config["architecture"].get<std::string>();
-  returnedConfig.config = config_json;
-  returnedConfig.metadata = config.value("metadata", nlohmann::json());
-  returnedConfig.weights = weights;
-  returnedConfig.expected_sample_rate = nam::get_sample_rate_from_nam_file(config);
-}
-
-std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, DspLoadOptions options)
+// Borrow the JSON for the duration of construction. Only the weights are consumed.
+struct DspDataView
 {
-  dspData temp;
-  return get_dsp(config_filename, temp, options);
-}
+  const std::string& version;
+  const std::string& architecture;
+  const nlohmann::json& config;
+  const nlohmann::json& metadata;
+  std::vector<float>& weights;
+  double expected_sample_rate;
+};
 
-std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, DspLoadOptions options)
+std::unique_ptr<DSP> build_dsp(const DspDataView& conf, DspLoadOptions options);
+
+std::unique_ptr<DSP> load_json(const nlohmann::json& model, dspData* snapshot, DspLoadOptions options)
 {
-  dspData temp;
-  return get_dsp(config, temp, options);
+  const auto version = model["version"].get<std::string>();
+  verify_config_version(version);
+  const auto& config = model["config"];
+  auto weights = GetWeights(model);
+  const auto architecture = model["architecture"].get<std::string>();
+  const auto it = model.find("metadata");
+  const nlohmann::json empty;
+  const auto& metadata = it == model.end() ? empty : *it;
+  const auto sample_rate = get_sample_rate_from_nam_file(model);
+
+  if (snapshot)
+  {
+    *snapshot = {version, architecture, config, metadata, weights, sample_rate};
+    return build_dsp({version, architecture, snapshot->config, snapshot->metadata, weights, sample_rate}, options);
+  }
+  return build_dsp({version, architecture, config, metadata, weights, sample_rate}, options);
 }
 
-std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, dspData& returnedConfig,
-                             DspLoadOptions options)
+std::unique_ptr<DSP> load_file(const std::filesystem::path& config_filename, dspData* snapshot, DspLoadOptions options)
 {
   auto extension = config_filename.extension().string();
   std::transform(extension.begin(), extension.end(), extension.begin(),
@@ -186,34 +200,34 @@ std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, dspDat
                      {"in_channels", 1},
                      {"out_channels", out_channels}};
     config.metadata = nullptr;
-    returnedConfig = std::move(config);
+    if (snapshot)
+      *snapshot = config;
+    return get_dsp(config, options);
   }
-  else
-  {
-    const auto j = validate_nam_file(config_filename);
-    populate_dsp_data(j, returnedConfig);
-  }
+  return load_json(validate_nam_file(config_filename), snapshot, options);
+}
 
-  /*Copy to a new dsp_config object for get_dsp below,
-   since not sure if weights actually get modified as being non-const references on some
-   model constructors inside get_dsp(dsp_config& conf).
-   We need to return unmodified version of dsp_config via returnedConfig.*/
-  dspData conf = returnedConfig;
+} // namespace
 
-  return get_dsp(conf, options);
+std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, DspLoadOptions options)
+{
+  return load_file(config_filename, nullptr, options);
+}
+
+std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, DspLoadOptions options)
+{
+  return load_json(config, nullptr, options);
+}
+
+std::unique_ptr<DSP> get_dsp(const std::filesystem::path config_filename, dspData& returnedConfig,
+                             DspLoadOptions options)
+{
+  return load_file(config_filename, &returnedConfig, options);
 }
 
 std::unique_ptr<DSP> get_dsp(const nlohmann::json& config, dspData& returnedConfig, DspLoadOptions options)
 {
-  populate_dsp_data(config, returnedConfig);
-
-  /*Copy to a new dsp_config object for get_dsp below,
-   since not sure if weights actually get modified as being non-const references on some
-   model constructors inside get_dsp(dsp_config& conf).
-   We need to return unmodified version of dsp_config via returnedConfig.*/
-  dspData conf = returnedConfig;
-
-  return get_dsp(conf, options);
+  return load_json(config, &returnedConfig, options);
 }
 
 // =============================================================================
@@ -229,14 +243,15 @@ std::unique_ptr<ModelConfig> parse_model_config_json(const std::string& architec
 namespace
 {
 
-void apply_metadata(DSP& dsp, const ModelMetadata& metadata)
+std::unique_ptr<DSP> apply_metadata(std::unique_ptr<DSP> dsp, const ModelMetadata& metadata)
 {
   if (metadata.loudness.has_value())
-    dsp.SetLoudness(metadata.loudness.value());
+    dsp->SetLoudness(metadata.loudness.value());
   if (metadata.input_level.has_value())
-    dsp.SetInputLevel(metadata.input_level.value());
+    dsp->SetInputLevel(metadata.input_level.value());
   if (metadata.output_level.has_value())
-    dsp.SetOutputLevel(metadata.output_level.value());
+    dsp->SetOutputLevel(metadata.output_level.value());
+  return dsp;
 }
 
 } // anonymous namespace
@@ -244,9 +259,18 @@ void apply_metadata(DSP& dsp, const ModelMetadata& metadata)
 std::unique_ptr<DSP> create_dsp(std::unique_ptr<ModelConfig> config, std::vector<float> weights,
                                 const ModelMetadata& metadata)
 {
-  auto out = config->create(std::move(weights), metadata.sample_rate);
-  apply_metadata(*out, metadata);
-  return out;
+  return apply_metadata(config->create(std::move(weights), metadata.sample_rate), metadata);
+}
+
+std::unique_ptr<DSP> ConfigParserRegistry::create(const std::string& name, const nlohmann::json& config,
+                                                  std::vector<float>& weights, const ModelMetadata& metadata) const
+{
+  const auto& entry = lookup(name);
+  if (entry.create)
+    return apply_metadata(entry.create(config, std::move(weights), metadata.sample_rate), metadata);
+
+  auto parsed = entry.parse(config, metadata.sample_rate);
+  return create_dsp(std::move(parsed), std::move(weights), metadata);
 }
 
 // =============================================================================
@@ -256,7 +280,7 @@ std::unique_ptr<DSP> create_dsp(std::unique_ptr<ModelConfig> config, std::vector
 namespace
 {
 
-std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf)
+std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(const DspDataView& conf)
 {
   verify_config_version(conf.version);
 
@@ -267,9 +291,10 @@ std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf)
 
   if (!conf.metadata.is_null())
   {
-    auto extract = [&conf](const std::string& key) -> std::optional<double> {
-      if (conf.metadata.find(key) != conf.metadata.end() && !conf.metadata[key].is_null())
-        return conf.metadata[key].get<double>();
+    auto extract = [&conf](const char* key) -> std::optional<double> {
+      const auto it = conf.metadata.find(key);
+      if (it != conf.metadata.end() && !it->is_null())
+        return it->get<double>();
       return std::nullopt;
     };
     metadata.loudness = extract("loudness");
@@ -277,13 +302,10 @@ std::unique_ptr<DSP> get_dsp_with_current_prewarm_default(dspData& conf)
     metadata.output_level = extract("output_level_dbu");
   }
 
-  auto model_config = ConfigParserRegistry::instance().parse(conf.architecture, conf.config, conf.expected_sample_rate);
-  return create_dsp(std::move(model_config), std::move(conf.weights), metadata);
+  return ConfigParserRegistry::instance().create(conf.architecture, conf.config, conf.weights, metadata);
 }
 
-} // anonymous namespace
-
-std::unique_ptr<DSP> get_dsp(dspData& conf, DspLoadOptions options)
+std::unique_ptr<DSP> build_dsp(const DspDataView& conf, DspLoadOptions options)
 {
   if (!options.prewarm.has_value())
     return get_dsp_with_current_prewarm_default(conf);
@@ -293,6 +315,15 @@ std::unique_ptr<DSP> get_dsp(dspData& conf, DspLoadOptions options)
   if (dsp != nullptr)
     dsp->SetPrewarmOnReset(scoped_prewarm_default.PreviousPrewarmOnReset());
   return dsp;
+}
+
+} // anonymous namespace
+
+std::unique_ptr<DSP> get_dsp(dspData& conf, DspLoadOptions options)
+{
+  const DspDataView view{
+    conf.version, conf.architecture, conf.config, conf.metadata, conf.weights, conf.expected_sample_rate};
+  return build_dsp(view, options);
 }
 
 double get_sample_rate_from_nam_file(const nlohmann::json& j)

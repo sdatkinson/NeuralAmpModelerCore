@@ -8,6 +8,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "json.hpp"
@@ -47,10 +48,14 @@ public:
 /// \brief Function type for parsing a ModelConfig from JSON
 using ConfigParserFunction = std::function<std::unique_ptr<ModelConfig>(const nlohmann::json&, double)>;
 
+/// Optional for composite models whose deferred configuration owns the entire child JSON.
+/// The synchronous factory borrows the input only until it returns.
+using ImmediateFactory = std::unique_ptr<DSP> (*)(const nlohmann::json&, std::vector<float>, double);
+
 /// \brief Singleton registry mapping architecture names to config parser functions
 ///
-/// Both built-in and external architectures register here. There is one
-/// construction path for all architectures.
+/// Both built-in and external architectures register here. parse() always returns
+/// an owning config. create() can construct directly when the parser opts in.
 class ConfigParserRegistry
 {
 public:
@@ -66,11 +71,7 @@ public:
   /// \throws std::runtime_error If the name is already registered
   void registerParser(const std::string& name, ConfigParserFunction func)
   {
-    if (parsers_.find(name) != parsers_.end())
-    {
-      throw std::runtime_error("Config parser already registered for: " + name);
-    }
-    parsers_[name] = std::move(func);
+    registerEntry(name, std::move(func), nullptr);
   }
 
   /// \brief Check whether an architecture name is registered
@@ -80,16 +81,37 @@ public:
   /// \throws std::runtime_error If no parser is registered for the given name
   std::unique_ptr<ModelConfig> parse(const std::string& name, const nlohmann::json& config, double sampleRate) const
   {
+    return lookup(name).parse(config, sampleRate);
+  }
+
+  /// Construct immediately, consuming the weights and borrowing the JSON for this call.
+  std::unique_ptr<DSP> create(const std::string& name, const nlohmann::json& config, std::vector<float>& weights,
+                              const ModelMetadata& metadata) const;
+
+private:
+  friend struct ConfigParserHelper;
+  struct Entry
+  {
+    ConfigParserFunction parse;
+    ImmediateFactory create;
+  };
+  std::unordered_map<std::string, Entry> parsers_;
+
+  void registerEntry(const std::string& name, ConfigParserFunction func, ImmediateFactory create)
+  {
+    if (!parsers_.emplace(name, Entry{std::move(func), create}).second)
+      throw std::runtime_error("Config parser already registered for: " + name);
+  }
+
+  const Entry& lookup(const std::string& name) const
+  {
     auto it = parsers_.find(name);
     if (it == parsers_.end())
     {
       throw std::runtime_error("No config parser registered for architecture: " + name);
     }
-    return it->second(config, sampleRate);
+    return it->second;
   }
-
-private:
-  std::unordered_map<std::string, ConfigParserFunction> parsers_;
 };
 
 /// \brief Auto-registration helper for config parsers
@@ -97,16 +119,15 @@ private:
 /// Create a static instance to register a config parser at program startup.
 struct ConfigParserHelper
 {
-  ConfigParserHelper(const std::string& name, ConfigParserFunction func)
+  ConfigParserHelper(const std::string& name, ConfigParserFunction func, ImmediateFactory create = nullptr)
   {
-    ConfigParserRegistry::instance().registerParser(name, std::move(func));
+    ConfigParserRegistry::instance().registerEntry(name, std::move(func), create);
   }
 };
 
 /// \brief Construct a DSP object from a typed config, weights, and metadata
 ///
-/// This is the single construction path used by both JSON and binary loaders.
-/// Handles construction and metadata application.
+/// Used by binary loaders and JSON parsers that return a typed config.
 /// \param config Architecture-specific configuration (abstract base)
 /// \param weights Model weights (taken by value to allow move for WaveNet)
 /// \param metadata Model metadata (version, sample rate, loudness, levels)

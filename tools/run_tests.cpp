@@ -336,6 +336,9 @@ int main()
   test_get_dsp::test_get_dsp_prewarm_option_suppresses_constructor_reset_prewarm();
   test_get_dsp::test_get_dsp_prewarm_option_forces_constructor_reset_prewarm();
   test_get_dsp::test_get_dsp_with_returned_config_constructs_once();
+  test_get_dsp::test_get_dsp_rejects_malformed_weights();
+  test_get_dsp::test_nested_version_error_restores_prewarm();
+  test_get_dsp::test_composite_load_preserves_config_and_metadata();
 
   test_nam_file::test_accepts_minimum_valid_file();
   test_nam_file::test_rejects_non_object_json();

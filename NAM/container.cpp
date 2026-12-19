@@ -149,11 +149,15 @@ int ContainerModel::GetPrewarmSamples()
 // Config / factory
 // =============================================================================
 
-std::unique_ptr<DSP> ContainerConfig::create(std::vector<float> weights, double sampleRate)
+static std::unique_ptr<DSP> create_container(const nlohmann::json& config, std::vector<float> weights,
+                                             double sampleRate)
 {
   (void)weights; // Container has no top-level weights
 
-  auto submodels_json = raw_config["submodels"];
+  // Preserve the missing-key error without inserting a null value into the caller's JSON.
+  const nlohmann::json missing;
+  const auto& submodels_json =
+    config.is_null() || (config.is_object() && !config.contains("submodels")) ? missing : config["submodels"];
   if (!submodels_json.is_array() || submodels_json.empty())
     throw std::runtime_error("SlimmableContainer: 'submodels' must be a non-empty array");
 
@@ -174,6 +178,11 @@ std::unique_ptr<DSP> ContainerConfig::create(std::vector<float> weights, double 
   return std::make_unique<ContainerModel>(std::move(submodels), sampleRate);
 }
 
+std::unique_ptr<DSP> ContainerConfig::create(std::vector<float> weights, double sampleRate)
+{
+  return create_container(raw_config, std::move(weights), sampleRate);
+}
+
 std::unique_ptr<ModelConfig> create_config(const nlohmann::json& config, double sampleRate)
 {
   auto c = std::make_unique<ContainerConfig>();
@@ -183,7 +192,7 @@ std::unique_ptr<ModelConfig> create_config(const nlohmann::json& config, double 
 }
 
 // Auto-register
-static ConfigParserHelper _register_SlimmableContainer("SlimmableContainer", create_config);
+static ConfigParserHelper _register_SlimmableContainer("SlimmableContainer", create_config, create_container);
 
 } // namespace container
 } // namespace nam
