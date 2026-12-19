@@ -29,6 +29,7 @@ see the [CI workflow](.github/workflows/build.yml).
 
 * [`run_tests`](tools/run_tests.cpp) runs the unit tests.
 * [`loadmodel`](tools/loadmodel.cpp) checks whether Core can load a `.nam` file.
+* [`bench_load`](tools/bench_load.cpp) measures JSON parsing, DSP construction and their combined time. Build this optional target with `cmake --build build --target bench_load` in a Release build. Run `./build/tools/bench_load 200 32 example_models/A2.nam` for 200 trials of one parse and 32 independent instances per trial. It reports p50 and p99 in milliseconds, excluding file I/O, host reset, processing and teardown.
 * [`render`](tools/render.cpp) processes a WAV file through a model.
 * [`benchmodel`](tools/benchmodel.cpp) measures how quickly a model runs. For more granular profiling tools, see the [`main-profiling`](https://github.com/sdatkinson/NeuralAmpModelerCore/tree/main-profiling) branch.
 

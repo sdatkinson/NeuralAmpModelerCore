@@ -92,7 +92,7 @@ std::unique_ptr<nam::DSP> ConstructorResetFactory(const nlohmann::json& config, 
                                                   const double expectedSampleRate)
 {
   (void)config;
-  (void)weights;
+  weights.clear(); // Legacy factories can consume weights.
   return std::make_unique<ConstructorResetDSP>(expectedSampleRate);
 }
 
@@ -441,11 +441,98 @@ void test_get_dsp_with_returned_config_constructs_once()
 {
   gConstructorResetConstructCount = 0;
 
+  auto model = build_constructor_reset_config();
+  model["weights"] = {0.25, -0.5, 1, -2, 3u};
+  const auto original = model;
   nam::dspData returned_config;
-  auto dsp = nam::get_dsp(build_constructor_reset_config(), returned_config);
+  auto dsp = nam::get_dsp(model, returned_config);
 
   assert(dsp != nullptr);
   assert(gConstructorResetConstructCount == 1);
+  assert(model == original);
   assert(returned_config.architecture == kConstructorResetArchitecture);
+  assert(returned_config.weights == original.at("weights").get<std::vector<float>>());
+}
+
+void test_get_dsp_rejects_malformed_weights()
+{
+  auto model = build_constructor_reset_config();
+  for (const auto& invalid : {nlohmann::json::object(), nlohmann::json::array({1, "invalid"})})
+  {
+    model["weights"] = invalid;
+    try
+    {
+      nam::get_dsp(model);
+      assert(false);
+    }
+    catch (const nlohmann::json::type_error& error)
+    {
+      assert(error.id == 302);
+    }
+  }
+}
+
+void test_nested_version_error_restores_prewarm()
+{
+  auto child = build_constructor_reset_config();
+  child["version"] = "999.0.0";
+  auto parent = build_constructor_reset_config();
+  parent["architecture"] = "Sequential";
+  parent["config"]["models"] = nlohmann::json::array({child});
+  nam::DspLoadOptions options;
+  options.prewarm = false;
+  try
+  {
+    nam::get_dsp(parent, options);
+    assert(false);
+  }
+  catch (const std::runtime_error& error)
+  {
+    assert(std::string(error.what()).find("unsupported version 999.0.0") != std::string::npos);
+  }
+  auto next = nam::get_dsp(build_constructor_reset_config());
+  assert(next->GetPrewarmOnReset());
+}
+
+void test_composite_load_preserves_config_and_metadata()
+{
+  auto model = nlohmann::json::parse(R"({
+    "version":"0.7.0", "architecture":"SlimmableContainer", "sample_rate":48000, "weights":[],
+    "metadata":{"loudness":-13, "input_level_dbu":6, "output_level_dbu":null},
+    "config":{"submodels":[{"max_value":1, "model":{
+      "version":"0.7.0", "architecture":"Sequential", "sample_rate":48000, "weights":[],
+      "config":{"models":[{"version":"0.7.0", "architecture":"Linear", "sample_rate":48000,
+        "config":{"receptive_field":1, "bias":false}, "weights":[0.5]}]}
+    }}]}
+  })");
+  const auto original = model;
+  nam::dspData snapshot;
+  auto first = nam::get_dsp(model);
+  auto second = nam::get_dsp(model, snapshot);
+  auto deferred = nam::parse_model_config_json(snapshot.architecture, model.at("config"), 48000);
+  assert(model == original);
+  model.clear();
+
+  assert(snapshot.config == original.at("config"));
+  assert(snapshot.metadata == original.at("metadata"));
+  assert(snapshot.expected_sample_rate == 48000);
+  auto reloaded = nam::get_dsp(snapshot);
+  snapshot = {};
+  auto later = deferred->create({}, 48000);
+  for (auto* dsp : {first.get(), second.get(), reloaded.get()})
+  {
+    assert(dsp->HasLoudness() && dsp->GetLoudness() == -13);
+    assert(dsp->HasInputLevel() && dsp->GetInputLevel() == 6);
+    assert(!dsp->HasOutputLevel());
+  }
+  for (auto* dsp : {first.get(), second.get(), reloaded.get(), later.get()})
+  {
+    dsp->Reset(48000, 1);
+    NAM_SAMPLE input = 0.25, output = 0.0;
+    NAM_SAMPLE* in = &input;
+    NAM_SAMPLE* out = &output;
+    dsp->process(&in, &out, 1);
+    assert(output == 0.125);
+  }
 }
 }; // namespace test_get_dsp

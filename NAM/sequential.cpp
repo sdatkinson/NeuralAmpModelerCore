@@ -247,13 +247,19 @@ void SequentialModel::SetMaxBufferSize(const int maxBufferSize)
   }
 }
 
-std::unique_ptr<DSP> SequentialConfig::create(std::vector<float> weights, const double sampleRate)
+static std::unique_ptr<DSP> create_sequential(const nlohmann::json& config, std::vector<float> weights,
+                                              double sampleRate)
 {
   if (!weights.empty())
     throw std::runtime_error("Sequential: top-level weights must be empty; weights belong to the child models");
 
-  auto models = build_models(raw_config);
+  auto models = build_models(config);
   return std::make_unique<SequentialModel>(std::move(models), sampleRate);
+}
+
+std::unique_ptr<DSP> SequentialConfig::create(std::vector<float> weights, const double sampleRate)
+{
+  return create_sequential(raw_config, std::move(weights), sampleRate);
 }
 
 std::unique_ptr<ModelConfig> create_config(const nlohmann::json& config, const double sampleRate)
@@ -264,7 +270,7 @@ std::unique_ptr<ModelConfig> create_config(const nlohmann::json& config, const d
   return parsed;
 }
 
-static ConfigParserHelper _register_Sequential("Sequential", create_config);
+static ConfigParserHelper _register_Sequential("Sequential", create_config, create_sequential);
 
 } // namespace sequential
 } // namespace nam
