@@ -26,7 +26,24 @@
 
   #include <Eigen/Dense>
 
+  #include "../../compiler.h"
   #include "../../dsp.h"
+
+  #ifndef NAM_A2_NEON
+    #if defined(__aarch64__) || defined(_M_ARM64)
+      #define NAM_A2_NEON 1
+    #else
+      #define NAM_A2_NEON 0
+    #endif
+  #endif
+
+  #if NAM_A2_NEON
+    #if defined(_MSC_VER) && !defined(__clang__)
+      #include <arm64_neon.h>
+    #else
+      #include <arm_neon.h>
+    #endif
+  #endif
 
 namespace nam
 {
@@ -171,7 +188,7 @@ private:
   // template parameter so clang can fully unroll the tap loop and schedule
   // FMAs across taps. For the A2 shape we only need K=6 and K=15.
   template <int KernelSize>
-  void _layer_forward_k(Layer& L, const float* cond, int num_frames);
+  void _layer_forward_k(Layer& L, const float* cond, int num_frames, bool is_first, bool is_last);
 };
 
 // -----------------------------------------------------------------------------
@@ -392,19 +409,39 @@ void A2FastModel<Channels>::PrewarmFromCache()
   for (auto& L : _layers)
   {
     const size_t columns = L.history.size() / Channels;
-    for (size_t column = 0; column < columns; column++)
+  #if NAM_A2_NEON
+    if constexpr (Channels == 3)
     {
-      std::copy(L.cached_prewarm_state.begin(), L.cached_prewarm_state.end(),
-                L.history.begin() + static_cast<std::ptrdiff_t>(column * Channels));
+      for (size_t c = 0; c < 3; ++c)
+        std::fill_n(L.history.data() + c * columns, columns, L.cached_prewarm_state[c]);
+    }
+    else
+  #endif
+    {
+      for (size_t column = 0; column < columns; column++)
+      {
+        std::copy(L.cached_prewarm_state.begin(), L.cached_prewarm_state.end(),
+                  L.history.begin() + static_cast<std::ptrdiff_t>(column * Channels));
+      }
     }
     L.write_pos = L.max_lookback;
   }
 
   const size_t head_columns = _head_history.size() / Channels;
-  for (size_t column = 0; column < head_columns; column++)
+  #if NAM_A2_NEON
+  if constexpr (Channels == 3)
   {
-    std::copy(_cached_head_prewarm_state.begin(), _cached_head_prewarm_state.end(),
-              _head_history.begin() + static_cast<std::ptrdiff_t>(column * Channels));
+    for (size_t c = 0; c < 3; ++c)
+      std::fill_n(_head_history.data() + c * head_columns, head_columns, _cached_head_prewarm_state[c]);
+  }
+  else
+  #endif
+  {
+    for (size_t column = 0; column < head_columns; column++)
+    {
+      std::copy(_cached_head_prewarm_state.begin(), _cached_head_prewarm_state.end(),
+                _head_history.begin() + static_cast<std::ptrdiff_t>(column * Channels));
+    }
   }
   _head_write_pos = kHeadKernelSize - 1;
 }
@@ -419,8 +456,19 @@ void A2FastModel<Channels>::CacheStateAsPrewarmed()
   #else
     const int last_column = L.write_pos - 1;
   #endif
-    std::copy_n(L.history.begin() + static_cast<std::ptrdiff_t>(last_column * Channels), Channels,
-                L.cached_prewarm_state.begin());
+  #if NAM_A2_NEON
+    if constexpr (Channels == 3)
+    {
+      const size_t columns = L.history.size() / 3;
+      for (size_t c = 0; c < 3; ++c)
+        L.cached_prewarm_state[c] = L.history[c * columns + static_cast<size_t>(last_column)];
+    }
+    else
+  #endif
+    {
+      std::copy_n(L.history.begin() + static_cast<std::ptrdiff_t>(last_column * Channels), Channels,
+                  L.cached_prewarm_state.begin());
+    }
   }
 
   #if NAM_A2_RING_MODE == 1
@@ -428,8 +476,19 @@ void A2FastModel<Channels>::CacheStateAsPrewarmed()
   #else
   const int last_head_column = _head_write_pos - 1;
   #endif
-  std::copy_n(_head_history.begin() + static_cast<std::ptrdiff_t>(last_head_column * Channels), Channels,
-              _cached_head_prewarm_state.begin());
+  #if NAM_A2_NEON
+  if constexpr (Channels == 3)
+  {
+    const size_t head_columns = _head_history.size() / 3;
+    for (size_t c = 0; c < 3; ++c)
+      _cached_head_prewarm_state[c] = _head_history[c * head_columns + static_cast<size_t>(last_head_column)];
+  }
+  else
+  #endif
+  {
+    std::copy_n(_head_history.begin() + static_cast<std::ptrdiff_t>(last_head_column * Channels), Channels,
+                _cached_head_prewarm_state.begin());
+  }
   _has_cached_prewarm_state = true;
 }
 
@@ -446,6 +505,34 @@ inline int A2FastModel<Channels>::WriteMirroredRing(float* history, const float*
                                                   int num_frames) const
 {
   const int first = std::min(num_frames, ring_size - write_pos);
+    #if NAM_A2_NEON
+  if constexpr (Channels == 3)
+  {
+    // Planar layout: 3 contiguous channel planes of (ring_size + _chunk_size) floats.
+    const size_t ring_stride = static_cast<size_t>(ring_size + _chunk_size);
+    const size_t in_stride = static_cast<size_t>(_chunk_size);
+    const size_t first_bytes = static_cast<size_t>(first) * sizeof(float);
+    const int mirror_first = (write_pos < _chunk_size) ? std::min(first, _chunk_size - write_pos) : 0;
+    const size_t mirror_first_bytes = static_cast<size_t>(mirror_first) * sizeof(float);
+    const size_t wrap_bytes = static_cast<size_t>(num_frames - first) * sizeof(float);
+    for (size_t c = 0; c < 3; ++c)
+    {
+      float* const dst = history + c * ring_stride;
+      float* const mirror = dst + ring_size;
+      const float* const src = input + c * in_stride;
+      std::memcpy(dst + write_pos, src, first_bytes);
+      if (mirror_first > 0)
+        std::memcpy(mirror + write_pos, src, mirror_first_bytes);
+      if (first < num_frames)
+      {
+        const float* const wrapped_src = src + first;
+        std::memcpy(dst, wrapped_src, wrap_bytes);
+        std::memcpy(mirror, wrapped_src, wrap_bytes);
+      }
+    }
+    return (write_pos + num_frames) & (ring_size - 1);
+  }
+    #endif
   const size_t start = static_cast<size_t>(write_pos) * Channels;
   float* const mirror = history + static_cast<size_t>(ring_size) * Channels;
   std::memcpy(history + start, input, static_cast<size_t>(first) * Channels * sizeof(float));
@@ -469,6 +556,30 @@ void A2FastModel<Channels>::_ring_write(Layer& L, int num_frames)
   #if NAM_A2_RING_MODE == 1
   L.write_pos = WriteMirroredRing(L.history.data(), _layer_in.data(), L.pow2_size, L.write_pos, num_frames);
   #else
+    #if NAM_A2_NEON
+  if constexpr (Channels == 3)
+  {
+    const size_t ring_stride = static_cast<size_t>(L.history_cols);
+    const size_t in_stride = static_cast<size_t>(_chunk_size);
+    if (L.write_pos + num_frames > L.history_cols)
+    {
+      const int keep = L.max_lookback;
+      for (size_t c = 0; c < 3; ++c)
+      {
+        float* const dst = L.history.data() + c * ring_stride;
+        std::memmove(dst, dst + (L.write_pos - keep), static_cast<size_t>(keep) * sizeof(float));
+      }
+      L.write_pos = keep;
+    }
+    for (size_t c = 0; c < 3; ++c)
+    {
+      std::memcpy(L.history.data() + c * ring_stride + L.write_pos, _layer_in.data() + c * in_stride,
+                  static_cast<size_t>(num_frames) * sizeof(float));
+    }
+    L.write_pos += num_frames;
+    return;
+  }
+    #endif
   if (L.write_pos + num_frames > L.history_cols)
   {
     const int keep = L.max_lookback;
@@ -490,6 +601,29 @@ void A2FastModel<Channels>::_head_ring_write(int num_frames)
                                       num_frames);
   #else
   const int keep = kHeadKernelSize - 1;
+    #if NAM_A2_NEON
+  if constexpr (Channels == 3)
+  {
+    const size_t ring_stride = static_cast<size_t>(_head_history_cols);
+    const size_t in_stride = static_cast<size_t>(_chunk_size);
+    if (_head_write_pos + num_frames > _head_history_cols)
+    {
+      for (size_t c = 0; c < 3; ++c)
+      {
+        float* const dst = _head_history.data() + c * ring_stride;
+        std::memmove(dst, dst + (_head_write_pos - keep), static_cast<size_t>(keep) * sizeof(float));
+      }
+      _head_write_pos = keep;
+    }
+    for (size_t c = 0; c < 3; ++c)
+    {
+      std::memcpy(_head_history.data() + c * ring_stride + _head_write_pos, _head_sum.data() + c * in_stride,
+                  static_cast<size_t>(num_frames) * sizeof(float));
+    }
+    _head_write_pos += num_frames;
+    return;
+  }
+    #endif
   if (_head_write_pos + num_frames > _head_history_cols)
   {
     std::memmove(_head_history.data(), _head_history.data() + static_cast<size_t>(_head_write_pos - keep) * Channels,
@@ -511,9 +645,182 @@ void A2FastModel<Channels>::_head_ring_write(int num_frames)
 // so the K tap loop + per-tap weight offsets become compile-time constants;
 // clang fully unrolls and can schedule FMAs across taps. Called from the
 // runtime dispatcher below for each A2 kernel size (6 and 15).
+  #if NAM_A2_NEON
+// Register-resident 3x3 fused planar tile over Groups * 4 frames (zero _z traffic,
+// zero ld3/st3 permute overhead). Channels are stored as 3 contiguous planes.
+template <int KernelSize, int Groups>
+inline void a2_ch3_tile_neon(const float* const (&tap_ptrs)[KernelSize], size_t hist_stride,
+                             const float* NAM_RESTRICT w_base, const float* NAM_RESTRICT conv_b,
+                             const float* NAM_RESTRICT mixin_w, const float* NAM_RESTRICT l1x1_w,
+                             const float* NAM_RESTRICT l1x1_b, const float* NAM_RESTRICT cond,
+                             float* NAM_RESTRICT hsum_ptr, float* NAM_RESTRICT lin_ptr, size_t buf_stride, int f,
+                             bool is_first, bool is_last)
+{
+  const float32x4_t cb0 = vdupq_n_f32(conv_b[0]);
+  const float32x4_t cb1 = vdupq_n_f32(conv_b[1]);
+  const float32x4_t cb2 = vdupq_n_f32(conv_b[2]);
+  float32x4_t a0[Groups];
+  float32x4_t a1[Groups];
+  float32x4_t a2[Groups];
+  for (int g = 0; g < Groups; ++g)
+  {
+    a0[g] = cb0;
+    a1[g] = cb1;
+    a2[g] = cb2;
+  }
+
+  for (int k = 0; k < KernelSize; ++k)
+  {
+    const float* p0 = tap_ptrs[k] + f;
+    const float* p1 = p0 + hist_stride;
+    const float* p2 = p1 + hist_stride;
+    const float* wk = w_base + static_cast<size_t>(k) * 9;
+    #if defined(__GNUC__) || defined(__clang__)
+    if (k + 1 < KernelSize)
+    {
+      const float* n0 = tap_ptrs[k + 1] + f;
+      __builtin_prefetch(n0, 0, 0);
+      __builtin_prefetch(n0 + hist_stride, 0, 0);
+      __builtin_prefetch(n0 + 2 * hist_stride, 0, 0);
+    }
+    #endif
+    const float32x4_t w0 = vld1q_f32(wk);
+    const float32x4_t w1 = vld1q_f32(wk + 4);
+    const float w8 = wk[8];
+    for (int g = 0; g < Groups; ++g)
+    {
+      const float32x4_t h0 = vld1q_f32(p0 + g * 4);
+      const float32x4_t h1 = vld1q_f32(p1 + g * 4);
+      const float32x4_t h2 = vld1q_f32(p2 + g * 4);
+      a0[g] = vfmaq_laneq_f32(a0[g], h0, w0, 0);
+      a1[g] = vfmaq_laneq_f32(a1[g], h0, w0, 1);
+      a2[g] = vfmaq_laneq_f32(a2[g], h0, w0, 2);
+      a0[g] = vfmaq_laneq_f32(a0[g], h1, w0, 3);
+      a1[g] = vfmaq_laneq_f32(a1[g], h1, w1, 0);
+      a2[g] = vfmaq_laneq_f32(a2[g], h1, w1, 1);
+      a0[g] = vfmaq_laneq_f32(a0[g], h2, w1, 2);
+      a1[g] = vfmaq_laneq_f32(a1[g], h2, w1, 3);
+      a2[g] = vfmaq_n_f32(a2[g], h2, w8);
+    }
+  }
+
+  // Mixin (cond_size == 1) + branchless LeakyReLU(0.01) + head_sum accumulate
+  const float mw0 = mixin_w[0];
+  const float mw1 = mixin_w[1];
+  const float mw2 = mixin_w[2];
+  const float32x4_t slope_v = vdupq_n_f32(kLeakySlope);
+  float* const hs0 = hsum_ptr + f;
+  float* const hs1 = hs0 + buf_stride;
+  float* const hs2 = hs1 + buf_stride;
+  for (int g = 0; g < Groups; ++g)
+  {
+    const float32x4_t cv = vld1q_f32(cond + f + g * 4);
+    a0[g] = vfmaq_n_f32(a0[g], cv, mw0);
+    a1[g] = vfmaq_n_f32(a1[g], cv, mw1);
+    a2[g] = vfmaq_n_f32(a2[g], cv, mw2);
+    a0[g] = vmaxq_f32(a0[g], vmulq_f32(a0[g], slope_v));
+    a1[g] = vmaxq_f32(a1[g], vmulq_f32(a1[g], slope_v));
+    a2[g] = vmaxq_f32(a2[g], vmulq_f32(a2[g], slope_v));
+
+    if (is_first)
+    {
+      vst1q_f32(hs0 + g * 4, a0[g]);
+      vst1q_f32(hs1 + g * 4, a1[g]);
+      vst1q_f32(hs2 + g * 4, a2[g]);
+    }
+    else
+    {
+      vst1q_f32(hs0 + g * 4, vaddq_f32(vld1q_f32(hs0 + g * 4), a0[g]));
+      vst1q_f32(hs1 + g * 4, vaddq_f32(vld1q_f32(hs1 + g * 4), a1[g]));
+      vst1q_f32(hs2 + g * 4, vaddq_f32(vld1q_f32(hs2 + g * 4), a2[g]));
+    }
+  }
+
+  // 3x3 layer1x1 residual (skipped on final layer since _layer_in is unused after)
+  if (!is_last)
+  {
+    const float32x4_t lw0 = vld1q_f32(l1x1_w);
+    const float32x4_t lw1 = vld1q_f32(l1x1_w + 4);
+    const float lw8 = l1x1_w[8];
+    const float32x4_t lb0 = vdupq_n_f32(l1x1_b[0]);
+    const float32x4_t lb1 = vdupq_n_f32(l1x1_b[1]);
+    const float32x4_t lb2 = vdupq_n_f32(l1x1_b[2]);
+    float* const lp0 = lin_ptr + f;
+    float* const lp1 = lp0 + buf_stride;
+    float* const lp2 = lp1 + buf_stride;
+    for (int g = 0; g < Groups; ++g)
+    {
+      float32x4_t o0 = vaddq_f32(vld1q_f32(lp0 + g * 4), lb0);
+      float32x4_t o1 = vaddq_f32(vld1q_f32(lp1 + g * 4), lb1);
+      float32x4_t o2 = vaddq_f32(vld1q_f32(lp2 + g * 4), lb2);
+      o0 = vfmaq_laneq_f32(o0, a0[g], lw0, 0);
+      o1 = vfmaq_laneq_f32(o1, a0[g], lw0, 1);
+      o2 = vfmaq_laneq_f32(o2, a0[g], lw0, 2);
+      o0 = vfmaq_laneq_f32(o0, a1[g], lw0, 3);
+      o1 = vfmaq_laneq_f32(o1, a1[g], lw1, 0);
+      o2 = vfmaq_laneq_f32(o2, a1[g], lw1, 1);
+      o0 = vfmaq_laneq_f32(o0, a2[g], lw1, 2);
+      o1 = vfmaq_laneq_f32(o1, a2[g], lw1, 3);
+      o2 = vfmaq_n_f32(o2, a2[g], lw8);
+      vst1q_f32(lp0 + g * 4, o0);
+      vst1q_f32(lp1 + g * 4, o1);
+      vst1q_f32(lp2 + g * 4, o2);
+    }
+  }
+}
+
+// Register-resident 8x8 layer1x1 residual add over 4 frames (zero z_buf memory traffic).
+inline void a2_ch8_l1x1_tile4_neon(const float32x4_t z[4][2], const float* NAM_RESTRICT l1x1_w, const float32x4_t lb0,
+                                   const float32x4_t lb1, float* NAM_RESTRICT lin)
+{
+  float32x4_t o00 = vaddq_f32(vld1q_f32(lin), lb0);
+  float32x4_t o01 = vaddq_f32(vld1q_f32(lin + 4), lb1);
+  float32x4_t o10 = vaddq_f32(vld1q_f32(lin + 8), lb0);
+  float32x4_t o11 = vaddq_f32(vld1q_f32(lin + 12), lb1);
+  float32x4_t o20 = vaddq_f32(vld1q_f32(lin + 16), lb0);
+  float32x4_t o21 = vaddq_f32(vld1q_f32(lin + 20), lb1);
+  float32x4_t o30 = vaddq_f32(vld1q_f32(lin + 24), lb0);
+  float32x4_t o31 = vaddq_f32(vld1q_f32(lin + 28), lb1);
+
+    #define NAM_A2_L1X1_STEP(HALF, U_BASE, LANE)                              \
+      do                                                                      \
+      {                                                                       \
+        const float32x4_t w0 = vld1q_f32(l1x1_w + ((U_BASE) + (LANE)) * 8);   \
+        const float32x4_t w1 = vld1q_f32(l1x1_w + ((U_BASE) + (LANE)) * 8 + 4); \
+        o00 = vfmaq_laneq_f32(o00, w0, z[0][HALF], LANE);                     \
+        o01 = vfmaq_laneq_f32(o01, w1, z[0][HALF], LANE);                     \
+        o10 = vfmaq_laneq_f32(o10, w0, z[1][HALF], LANE);                     \
+        o11 = vfmaq_laneq_f32(o11, w1, z[1][HALF], LANE);                     \
+        o20 = vfmaq_laneq_f32(o20, w0, z[2][HALF], LANE);                     \
+        o21 = vfmaq_laneq_f32(o21, w1, z[2][HALF], LANE);                     \
+        o30 = vfmaq_laneq_f32(o30, w0, z[3][HALF], LANE);                     \
+        o31 = vfmaq_laneq_f32(o31, w1, z[3][HALF], LANE);                     \
+      } while (0)
+
+  NAM_A2_L1X1_STEP(0, 0, 0);
+  NAM_A2_L1X1_STEP(0, 0, 1);
+  NAM_A2_L1X1_STEP(0, 0, 2);
+  NAM_A2_L1X1_STEP(0, 0, 3);
+  NAM_A2_L1X1_STEP(1, 4, 0);
+  NAM_A2_L1X1_STEP(1, 4, 1);
+  NAM_A2_L1X1_STEP(1, 4, 2);
+  NAM_A2_L1X1_STEP(1, 4, 3);
+    #undef NAM_A2_L1X1_STEP
+
+  vst1q_f32(lin, o00);
+  vst1q_f32(lin + 4, o01);
+  vst1q_f32(lin + 8, o10);
+  vst1q_f32(lin + 12, o11);
+  vst1q_f32(lin + 16, o20);
+  vst1q_f32(lin + 20, o21);
+  vst1q_f32(lin + 24, o30);
+  vst1q_f32(lin + 28, o31);
+}
+  #endif // NAM_A2_NEON
+
 template <int Channels>
 template <int KernelSize>
-void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int num_frames)
+void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int num_frames, bool is_first, bool is_last)
 {
   constexpr int K = KernelSize;
   const int D = L.dilation;
@@ -547,6 +854,80 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
 
   if constexpr (Channels == 3)
   {
+  #if NAM_A2_NEON
+    // Fused AArch64 NEON planar T=16 (4 x 4-frame) CH=3 layer kernel:
+    // conv -> mixin -> LeakyReLU -> head_sum -> 3x3 layer1x1 residual, all in
+    // registers with plain 128-bit planar loads and zero _z memory traffic.
+    const size_t hist_stride = L.history.size() / 3;
+    const size_t buf_stride = static_cast<size_t>(_chunk_size);
+    const float* tap_ptrs[K];
+    for (int k = 0; k < K; ++k)
+      tap_ptrs[k] = L.history.data() + tap_base_phys(K - 1 - k);
+
+    const float* NAM_RESTRICT w_base = L.conv_w.data();
+    const float* NAM_RESTRICT conv_b = L.conv_b.data();
+    const float* NAM_RESTRICT mixin_w = L.mixin_w.data();
+    const float* NAM_RESTRICT l1x1_w = L.l1x1_w.data();
+    const float* NAM_RESTRICT l1x1_b = L.l1x1_b.data();
+    float* NAM_RESTRICT hsum_ptr = _head_sum.data();
+    float* NAM_RESTRICT lin_ptr = _layer_in.data();
+
+    int f = 0;
+    for (; f + 16 <= num_frames; f += 16)
+    {
+      a2_ch3_tile_neon<K, 4>(tap_ptrs, hist_stride, w_base, conv_b, mixin_w, l1x1_w, l1x1_b, cond, hsum_ptr, lin_ptr,
+                             buf_stride, f, is_first, is_last);
+    }
+    for (; f + 4 <= num_frames; f += 4)
+    {
+      a2_ch3_tile_neon<K, 1>(tap_ptrs, hist_stride, w_base, conv_b, mixin_w, l1x1_w, l1x1_b, cond, hsum_ptr, lin_ptr,
+                             buf_stride, f, is_first, is_last);
+    }
+    for (; f < num_frames; ++f)
+    {
+      float a0 = conv_b[0];
+      float a1 = conv_b[1];
+      float a2 = conv_b[2];
+      for (int k = 0; k < K; ++k)
+      {
+        const float* p0 = tap_ptrs[k] + f;
+        const float s0 = p0[0];
+        const float s1 = p0[hist_stride];
+        const float s2 = p0[2 * hist_stride];
+        const float* wk = w_base + static_cast<size_t>(k) * 9;
+        a0 += wk[0] * s0 + wk[3] * s1 + wk[6] * s2;
+        a1 += wk[1] * s0 + wk[4] * s1 + wk[7] * s2;
+        a2 += wk[2] * s0 + wk[5] * s1 + wk[8] * s2;
+      }
+      const float cf = cond[f];
+      a0 += mixin_w[0] * cf;
+      a1 += mixin_w[1] * cf;
+      a2 += mixin_w[2] * cf;
+      a0 = (a0 >= 0.0f) ? a0 : a0 * kLeakySlope;
+      a1 = (a1 >= 0.0f) ? a1 : a1 * kLeakySlope;
+      a2 = (a2 >= 0.0f) ? a2 : a2 * kLeakySlope;
+      if (is_first)
+      {
+        hsum_ptr[f] = a0;
+        hsum_ptr[buf_stride + f] = a1;
+        hsum_ptr[2 * buf_stride + f] = a2;
+      }
+      else
+      {
+        hsum_ptr[f] += a0;
+        hsum_ptr[buf_stride + f] += a1;
+        hsum_ptr[2 * buf_stride + f] += a2;
+      }
+      if (!is_last)
+      {
+        lin_ptr[f] += l1x1_b[0] + l1x1_w[0] * a0 + l1x1_w[3] * a1 + l1x1_w[6] * a2;
+        lin_ptr[buf_stride + f] += l1x1_b[1] + l1x1_w[1] * a0 + l1x1_w[4] * a1 + l1x1_w[7] * a2;
+        lin_ptr[2 * buf_stride + f] += l1x1_b[2] + l1x1_w[2] * a0 + l1x1_w[5] * a1 + l1x1_w[8] * a2;
+      }
+    }
+  #else
+    (void)is_first;
+    (void)is_last;
     // Inner 3x3 GEMV fully unrolled: all 9 weights lifted into named consts
     // before the frame loop, the c-reduction kept in scalar temps a0/a1/a2 so
     // the compiler keeps them in FP registers across the frame loop. Mirrors
@@ -655,9 +1036,240 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
       lin[1] += lb1 + lw01 * a0 + lw11 * a1 + lw21 * a2;
       lin[2] += lb2 + lw02 * a0 + lw12 * a1 + lw22 * a2;
     }
+  #endif // NAM_A2_NEON
   }
   else
   {
+  #if NAM_A2_NEON
+    // Fused AArch64 NEON T=8 CH=8 layer kernel:
+    //   conv (all K taps, 8 frames in 16 NEON accumulators) -> mixin ->
+    //   LeakyReLU(0.01) -> head_sum accumulate -> 8x8 layer1x1 residual add,
+    // all completely in registers with zero _z memory traffic.
+    static_assert(Channels == 8, "A2FastModel NEON kernel expects Channels == 8");
+    const float* tap_ptrs[K];
+    for (int k = 0; k < K; ++k)
+      tap_ptrs[k] = L.history.data() + static_cast<size_t>(tap_base_phys(K - 1 - k)) * 8;
+
+    const float* NAM_RESTRICT w_base = L.conv_w.data();
+    const float* NAM_RESTRICT l1x1_w = L.l1x1_w.data();
+    const float* NAM_RESTRICT conv_b = L.conv_b.data();
+    const float* NAM_RESTRICT mixin_w = L.mixin_w.data();
+    const float* NAM_RESTRICT l1x1_b = L.l1x1_b.data();
+    float* NAM_RESTRICT hsum_ptr = _head_sum.data();
+    float* NAM_RESTRICT lin_ptr = _layer_in.data();
+
+    int f = 0;
+    for (; f + 8 <= num_frames; f += 8)
+    {
+      const float32x4_t cb0 = vld1q_f32(conv_b);
+      const float32x4_t cb1 = vld1q_f32(conv_b + 4);
+      float32x4_t acc[8][2];
+      for (int j = 0; j < 8; ++j)
+      {
+        acc[j][0] = cb0;
+        acc[j][1] = cb1;
+      }
+
+      for (int k = 0; k < K; ++k)
+      {
+        const float* hb_base = tap_ptrs[k] + static_cast<size_t>(f) * 8;
+        const float* wk_base = w_base + static_cast<size_t>(k) * 64;
+    #if defined(__GNUC__) || defined(__clang__)
+        if (k + 1 < K)
+        {
+          const float* hb_next = tap_ptrs[k + 1] + static_cast<size_t>(f) * 8;
+          __builtin_prefetch(hb_next, 0, 0);
+          __builtin_prefetch(hb_next + 16, 0, 0);
+          __builtin_prefetch(hb_next + 32, 0, 0);
+          __builtin_prefetch(hb_next + 48, 0, 0);
+        }
+    #endif
+
+    #define NAM_A2_CH8_T8_IN(H_ARR, CP, LANE)                           \
+      do                                                                \
+      {                                                                 \
+        const float32x4_t w0 = vld1q_f32(wk + (CP) * 8);                \
+        const float32x4_t w1 = vld1q_f32(wk + (CP) * 8 + 4);            \
+        acc[0][0] = vfmaq_laneq_f32(acc[0][0], w0, H_ARR[0], LANE);     \
+        acc[0][1] = vfmaq_laneq_f32(acc[0][1], w1, H_ARR[0], LANE);     \
+        acc[1][0] = vfmaq_laneq_f32(acc[1][0], w0, H_ARR[1], LANE);     \
+        acc[1][1] = vfmaq_laneq_f32(acc[1][1], w1, H_ARR[1], LANE);     \
+        acc[2][0] = vfmaq_laneq_f32(acc[2][0], w0, H_ARR[2], LANE);     \
+        acc[2][1] = vfmaq_laneq_f32(acc[2][1], w1, H_ARR[2], LANE);     \
+        acc[3][0] = vfmaq_laneq_f32(acc[3][0], w0, H_ARR[3], LANE);     \
+        acc[3][1] = vfmaq_laneq_f32(acc[3][1], w1, H_ARR[3], LANE);     \
+        acc[4][0] = vfmaq_laneq_f32(acc[4][0], w0, H_ARR[4], LANE);     \
+        acc[4][1] = vfmaq_laneq_f32(acc[4][1], w1, H_ARR[4], LANE);     \
+        acc[5][0] = vfmaq_laneq_f32(acc[5][0], w0, H_ARR[5], LANE);     \
+        acc[5][1] = vfmaq_laneq_f32(acc[5][1], w1, H_ARR[5], LANE);     \
+        acc[6][0] = vfmaq_laneq_f32(acc[6][0], w0, H_ARR[6], LANE);     \
+        acc[6][1] = vfmaq_laneq_f32(acc[6][1], w1, H_ARR[6], LANE);     \
+        acc[7][0] = vfmaq_laneq_f32(acc[7][0], w0, H_ARR[7], LANE);     \
+        acc[7][1] = vfmaq_laneq_f32(acc[7][1], w1, H_ARR[7], LANE);     \
+      } while (0)
+
+        // Process channels 0..3 and 4..7 in two non-unrolled halves so only
+        // 8 history vectors are live at a time (16 acc + 8 h + 2 w = 26 regs).
+    #if defined(__clang__)
+      #pragma clang loop unroll(disable)
+    #endif
+        for (int half = 0; half < 2; ++half)
+        {
+          const float* hb = hb_base + half * 4;
+          const float* wk = wk_base + half * 32;
+          float32x4_t hv[8];
+          for (int j = 0; j < 8; ++j)
+            hv[j] = vld1q_f32(hb + j * 8);
+          NAM_A2_CH8_T8_IN(hv, 0, 0);
+          NAM_A2_CH8_T8_IN(hv, 1, 1);
+          NAM_A2_CH8_T8_IN(hv, 2, 2);
+          NAM_A2_CH8_T8_IN(hv, 3, 3);
+        }
+    #undef NAM_A2_CH8_T8_IN
+      }
+
+      // Mixin (cond_size == 1)
+      const float32x4_t mw0 = vld1q_f32(mixin_w);
+      const float32x4_t mw1 = vld1q_f32(mixin_w + 4);
+      const float32x4_t c_lo = vld1q_f32(cond + f);
+      const float32x4_t c_hi = vld1q_f32(cond + f + 4);
+      acc[0][0] = vfmaq_laneq_f32(acc[0][0], mw0, c_lo, 0);
+      acc[0][1] = vfmaq_laneq_f32(acc[0][1], mw1, c_lo, 0);
+      acc[1][0] = vfmaq_laneq_f32(acc[1][0], mw0, c_lo, 1);
+      acc[1][1] = vfmaq_laneq_f32(acc[1][1], mw1, c_lo, 1);
+      acc[2][0] = vfmaq_laneq_f32(acc[2][0], mw0, c_lo, 2);
+      acc[2][1] = vfmaq_laneq_f32(acc[2][1], mw1, c_lo, 2);
+      acc[3][0] = vfmaq_laneq_f32(acc[3][0], mw0, c_lo, 3);
+      acc[3][1] = vfmaq_laneq_f32(acc[3][1], mw1, c_lo, 3);
+      acc[4][0] = vfmaq_laneq_f32(acc[4][0], mw0, c_hi, 0);
+      acc[4][1] = vfmaq_laneq_f32(acc[4][1], mw1, c_hi, 0);
+      acc[5][0] = vfmaq_laneq_f32(acc[5][0], mw0, c_hi, 1);
+      acc[5][1] = vfmaq_laneq_f32(acc[5][1], mw1, c_hi, 1);
+      acc[6][0] = vfmaq_laneq_f32(acc[6][0], mw0, c_hi, 2);
+      acc[6][1] = vfmaq_laneq_f32(acc[6][1], mw1, c_hi, 2);
+      acc[7][0] = vfmaq_laneq_f32(acc[7][0], mw0, c_hi, 3);
+      acc[7][1] = vfmaq_laneq_f32(acc[7][1], mw1, c_hi, 3);
+
+      // LeakyReLU(0.01) + head_sum accumulate
+      const float32x4_t slope_v = vdupq_n_f32(kLeakySlope);
+      if (is_first)
+      {
+        for (int j = 0; j < 8; ++j)
+        {
+          acc[j][0] = vmaxq_f32(acc[j][0], vmulq_f32(acc[j][0], slope_v));
+          acc[j][1] = vmaxq_f32(acc[j][1], vmulq_f32(acc[j][1], slope_v));
+          float* hp = hsum_ptr + static_cast<size_t>(f + j) * 8;
+          vst1q_f32(hp, acc[j][0]);
+          vst1q_f32(hp + 4, acc[j][1]);
+        }
+      }
+      else
+      {
+        for (int j = 0; j < 8; ++j)
+        {
+          acc[j][0] = vmaxq_f32(acc[j][0], vmulq_f32(acc[j][0], slope_v));
+          acc[j][1] = vmaxq_f32(acc[j][1], vmulq_f32(acc[j][1], slope_v));
+          float* hp = hsum_ptr + static_cast<size_t>(f + j) * 8;
+          vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), acc[j][0]));
+          vst1q_f32(hp + 4, vaddq_f32(vld1q_f32(hp + 4), acc[j][1]));
+        }
+      }
+
+      // 8x8 layer1x1 residual (skipped on final layer since _layer_in is unused after)
+      if (!is_last)
+      {
+        const float32x4_t lb0 = vld1q_f32(l1x1_b);
+        const float32x4_t lb1 = vld1q_f32(l1x1_b + 4);
+        a2_ch8_l1x1_tile4_neon(acc, l1x1_w, lb0, lb1, lin_ptr + static_cast<size_t>(f) * 8);
+        a2_ch8_l1x1_tile4_neon(acc + 4, l1x1_w, lb0, lb1, lin_ptr + static_cast<size_t>(f + 4) * 8);
+      }
+    }
+
+    // Vectorized single-frame tail for num_frames % 8
+    if (f < num_frames)
+    {
+      const float32x4_t cb0 = vld1q_f32(conv_b);
+      const float32x4_t cb1 = vld1q_f32(conv_b + 4);
+      const float32x4_t mw0 = vld1q_f32(mixin_w);
+      const float32x4_t mw1 = vld1q_f32(mixin_w + 4);
+      const float32x4_t lb0 = vld1q_f32(l1x1_b);
+      const float32x4_t lb1 = vld1q_f32(l1x1_b + 4);
+      const float32x4_t slope_v = vdupq_n_f32(kLeakySlope);
+      for (; f < num_frames; ++f)
+      {
+        float32x4_t a0 = cb0;
+        float32x4_t a1 = cb1;
+        for (int k = 0; k < K; ++k)
+        {
+          const float* hb = tap_ptrs[k] + static_cast<size_t>(f) * 8;
+          const float* wk = w_base + static_cast<size_t>(k) * 64;
+          const float32x4_t h_lo = vld1q_f32(hb);
+          const float32x4_t h_hi = vld1q_f32(hb + 4);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 0), h_lo, 0);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 4), h_lo, 0);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 8), h_lo, 1);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 12), h_lo, 1);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 16), h_lo, 2);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 20), h_lo, 2);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 24), h_lo, 3);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 28), h_lo, 3);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 32), h_hi, 0);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 36), h_hi, 0);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 40), h_hi, 1);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 44), h_hi, 1);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 48), h_hi, 2);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 52), h_hi, 2);
+          a0 = vfmaq_laneq_f32(a0, vld1q_f32(wk + 56), h_hi, 3);
+          a1 = vfmaq_laneq_f32(a1, vld1q_f32(wk + 60), h_hi, 3);
+        }
+
+        const float cf = cond[f];
+        a0 = vfmaq_n_f32(a0, mw0, cf);
+        a1 = vfmaq_n_f32(a1, mw1, cf);
+        a0 = vmaxq_f32(a0, vmulq_f32(a0, slope_v));
+        a1 = vmaxq_f32(a1, vmulq_f32(a1, slope_v));
+
+        float* hp = hsum_ptr + static_cast<size_t>(f) * 8;
+        if (is_first)
+        {
+          vst1q_f32(hp, a0);
+          vst1q_f32(hp + 4, a1);
+        }
+        else
+        {
+          vst1q_f32(hp, vaddq_f32(vld1q_f32(hp), a0));
+          vst1q_f32(hp + 4, vaddq_f32(vld1q_f32(hp + 4), a1));
+        }
+
+        if (!is_last)
+        {
+          float* lp = lin_ptr + static_cast<size_t>(f) * 8;
+          float32x4_t o0 = vaddq_f32(vld1q_f32(lp), lb0);
+          float32x4_t o1 = vaddq_f32(vld1q_f32(lp + 4), lb1);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 0), a0, 0);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 4), a0, 0);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 8), a0, 1);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 12), a0, 1);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 16), a0, 2);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 20), a0, 2);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 24), a0, 3);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 28), a0, 3);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 32), a1, 0);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 36), a1, 0);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 40), a1, 1);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 44), a1, 1);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 48), a1, 2);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 52), a1, 2);
+          o0 = vfmaq_laneq_f32(o0, vld1q_f32(l1x1_w + 56), a1, 3);
+          o1 = vfmaq_laneq_f32(o1, vld1q_f32(l1x1_w + 60), a1, 3);
+          vst1q_f32(lp, o0);
+          vst1q_f32(lp + 4, o1);
+        }
+      }
+    }
+  #else
+    (void)is_first;
+    (void)is_last;
     // Use Eigen's tuned 8x8 × 8xN GEMM for the whole block at once. Unlike a
     // small-tile version, this hits Eigen's actual GEMM kernel (tuned for
     // inner dimensions of ~64) rather than its tiny-matrix fallback path.
@@ -671,6 +1283,7 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
     //   - All conv + post-conv ops operate on the full block — even the
     //     mixin, bias, activation, and 1x1 residual are Eigen block ops so
     //     they vectorize the same way the GEMMs do.
+    (void)is_first;
     using MatCC = Eigen::Matrix<float, Channels, Channels>;
     using MatCDyn = Eigen::Matrix<float, Channels, Eigen::Dynamic>;
     using VecC = Eigen::Matrix<float, Channels, 1>;
@@ -702,8 +1315,12 @@ void A2FastModel<Channels>::_layer_forward_k(Layer& L, const float* cond, int nu
     ztile.noalias() += mixin_vec * cond_row; // rank-1 outer product
     ztile = (ztile.array() < 0.0f).select(ztile.array() * kLeakySlope, ztile.array());
     hsum_block += ztile;
-    lin_block.noalias() += l1x1_mat * ztile; // 8x8 × 8xN GEMM
-    lin_block.colwise() += l1x1_b_vec;
+    if (!is_last)
+    {
+      lin_block.noalias() += l1x1_mat * ztile; // 8x8 × 8xN GEMM
+      lin_block.colwise() += l1x1_b_vec;
+    }
+  #endif // NAM_A2_NEON
   }
 }
 
@@ -715,10 +1332,12 @@ void A2FastModel<Channels>::_layer_forward(int layer_idx, const float* cond, int
 {
   Layer& L = _layers[layer_idx];
   _ring_write(L, num_frames);
+  const bool is_first = (layer_idx == 0);
+  const bool is_last = (layer_idx == kNumLayers - 1);
   switch (L.kernel_size)
   {
-    case 6: _layer_forward_k<6>(L, cond, num_frames); break;
-    case 15: _layer_forward_k<15>(L, cond, num_frames); break;
+    case 6: _layer_forward_k<6>(L, cond, num_frames, is_first, is_last); break;
+    case 15: _layer_forward_k<15>(L, cond, num_frames, is_first, is_last); break;
     default: throw std::runtime_error("A2FastModel: unexpected kernel_size " + std::to_string(L.kernel_size));
   }
 }
@@ -732,24 +1351,132 @@ void A2FastModel<Channels>::_head_forward(float* output, int num_frames)
   _head_ring_write(num_frames);
   #if NAM_A2_RING_MODE == 1
   const int mask = _head_pow2_mask;
-  auto col_of = [&](int f, int k) { return (_head_write_pos - num_frames + f - (kHeadKernelSize - 1 - k)) & mask; };
+  auto tap_base_phys = [&](int k) { return (_head_write_pos - num_frames - (kHeadKernelSize - 1 - k)) & mask; };
   #else
   const int base = _head_write_pos - num_frames;
-  auto col_of = [&](int f, int k) { return base + f - (kHeadKernelSize - 1 - k); };
+  auto tap_base_phys = [&](int k) { return base - (kHeadKernelSize - 1 - k); };
   #endif
 
-  for (int f = 0; f < num_frames; f++)
+  #if NAM_A2_NEON
+  if constexpr (Channels == 3)
   {
-    float y = _head_b;
-    for (int k = 0; k < kHeadKernelSize; k++)
+    const size_t head_stride = _head_history.size() / 3;
+    const float* tap_ptrs[kHeadKernelSize];
+    for (int k = 0; k < kHeadKernelSize; ++k)
+      tap_ptrs[k] = _head_history.data() + tap_base_phys(k);
+
+    const float32x4_t bias_v = vdupq_n_f32(_head_b);
+    int f = 0;
+    for (; f + 8 <= num_frames; f += 8)
     {
-      const int col = col_of(f, k);
-      const float* src = &_head_history[static_cast<size_t>(col) * Channels];
-      const float* wk = _head_w[k].data();
-      for (int b = 0; b < Channels; b++)
-        y += wk[b] * src[b];
+      float32x4_t acc0 = bias_v;
+      float32x4_t acc1 = bias_v;
+      for (int k = 0; k < kHeadKernelSize; ++k)
+      {
+        const float* wk = _head_w[k].data();
+        const float* p0 = tap_ptrs[k] + f;
+        const float* p1 = p0 + head_stride;
+        const float* p2 = p1 + head_stride;
+        const float w0 = wk[0];
+        const float w1 = wk[1];
+        const float w2 = wk[2];
+        acc0 = vfmaq_n_f32(acc0, vld1q_f32(p0), w0);
+        acc1 = vfmaq_n_f32(acc1, vld1q_f32(p0 + 4), w0);
+        acc0 = vfmaq_n_f32(acc0, vld1q_f32(p1), w1);
+        acc1 = vfmaq_n_f32(acc1, vld1q_f32(p1 + 4), w1);
+        acc0 = vfmaq_n_f32(acc0, vld1q_f32(p2), w2);
+        acc1 = vfmaq_n_f32(acc1, vld1q_f32(p2 + 4), w2);
+      }
+      vst1q_f32(output + f, vmulq_n_f32(acc0, _head_scale));
+      vst1q_f32(output + f + 4, vmulq_n_f32(acc1, _head_scale));
     }
-    output[f] = y * _head_scale;
+    for (; f + 4 <= num_frames; f += 4)
+    {
+      float32x4_t acc = bias_v;
+      for (int k = 0; k < kHeadKernelSize; ++k)
+      {
+        const float* wk = _head_w[k].data();
+        const float* p0 = tap_ptrs[k] + f;
+        acc = vfmaq_n_f32(acc, vld1q_f32(p0), wk[0]);
+        acc = vfmaq_n_f32(acc, vld1q_f32(p0 + head_stride), wk[1]);
+        acc = vfmaq_n_f32(acc, vld1q_f32(p0 + 2 * head_stride), wk[2]);
+      }
+      vst1q_f32(output + f, vmulq_n_f32(acc, _head_scale));
+    }
+    for (; f < num_frames; ++f)
+    {
+      float y = _head_b;
+      for (int k = 0; k < kHeadKernelSize; ++k)
+      {
+        const float* p0 = tap_ptrs[k] + f;
+        const float* wk = _head_w[k].data();
+        y += wk[0] * p0[0] + wk[1] * p0[head_stride] + wk[2] * p0[2 * head_stride];
+      }
+      output[f] = y * _head_scale;
+    }
+  }
+  else if constexpr (Channels == 8)
+  {
+    const float* tap_ptrs[kHeadKernelSize];
+    for (int k = 0; k < kHeadKernelSize; ++k)
+      tap_ptrs[k] = _head_history.data() + static_cast<size_t>(tap_base_phys(k)) * 8;
+
+    int f = 0;
+    for (; f + 4 <= num_frames; f += 4)
+    {
+      float32x4_t v0 = vdupq_n_f32(0.0f);
+      float32x4_t v1 = vdupq_n_f32(0.0f);
+      float32x4_t v2 = vdupq_n_f32(0.0f);
+      float32x4_t v3 = vdupq_n_f32(0.0f);
+      for (int k = 0; k < kHeadKernelSize; ++k)
+      {
+        const float* wk = _head_w[k].data();
+        const float* x0 = tap_ptrs[k] + static_cast<size_t>(f) * 8;
+        const float32x4_t w0 = vld1q_f32(wk);
+        const float32x4_t w1 = vld1q_f32(wk + 4);
+        v0 = vfmaq_f32(v0, w0, vld1q_f32(x0));
+        v0 = vfmaq_f32(v0, w1, vld1q_f32(x0 + 4));
+        v1 = vfmaq_f32(v1, w0, vld1q_f32(x0 + 8));
+        v1 = vfmaq_f32(v1, w1, vld1q_f32(x0 + 12));
+        v2 = vfmaq_f32(v2, w0, vld1q_f32(x0 + 16));
+        v2 = vfmaq_f32(v2, w1, vld1q_f32(x0 + 20));
+        v3 = vfmaq_f32(v3, w0, vld1q_f32(x0 + 24));
+        v3 = vfmaq_f32(v3, w1, vld1q_f32(x0 + 28));
+      }
+      output[f] = (_head_b + vaddvq_f32(v0)) * _head_scale;
+      output[f + 1] = (_head_b + vaddvq_f32(v1)) * _head_scale;
+      output[f + 2] = (_head_b + vaddvq_f32(v2)) * _head_scale;
+      output[f + 3] = (_head_b + vaddvq_f32(v3)) * _head_scale;
+    }
+    for (; f < num_frames; ++f)
+    {
+      float32x4_t v = vdupq_n_f32(0.0f);
+      for (int k = 0; k < kHeadKernelSize; ++k)
+      {
+        const float* wk = _head_w[k].data();
+        const float* x = tap_ptrs[k] + static_cast<size_t>(f) * 8;
+        v = vfmaq_f32(v, vld1q_f32(wk), vld1q_f32(x));
+        v = vfmaq_f32(v, vld1q_f32(wk + 4), vld1q_f32(x + 4));
+      }
+      output[f] = (_head_b + vaddvq_f32(v)) * _head_scale;
+    }
+  }
+  else
+  #endif
+  {
+    for (int f = 0; f < num_frames; f++)
+    {
+      float y = _head_b;
+      for (int k = 0; k < kHeadKernelSize; k++)
+      {
+        const int col = tap_base_phys(k) + f;
+        const float* src = &_head_history[static_cast<size_t>(col) * Channels];
+        const float* wk = _head_w[k].data();
+        for (int b = 0; b < Channels; b++)
+          y += wk[b] * src[b];
+      }
+      output[f] = y * _head_scale;
+    }
   }
 }
 
@@ -773,17 +1500,42 @@ void A2FastModel<Channels>::ProcessChunk(const NAM_SAMPLE* in0, NAM_SAMPLE* out0
   // Rechannel: layer_in[c, f] = _rechannel_w[c] * input[f] for c in Channels.
   // Also prepare float cond buffer (input copied to float for inner loops).
   float* cond = _cond.data();
-  for (int f = 0; f < num_frames; f++)
+  #if NAM_A2_NEON
+  if constexpr (Channels == 3)
   {
-    const float x = static_cast<float>(in0[f]);
-    cond[f] = x;
-    float* lin = &_layer_in[static_cast<size_t>(f) * Channels];
-    for (int c = 0; c < Channels; c++)
-      lin[c] = _rechannel_w[c] * x;
+    const size_t stride = static_cast<size_t>(_chunk_size);
+    float* const lin0 = _layer_in.data();
+    float* const lin1 = lin0 + stride;
+    float* const lin2 = lin1 + stride;
+    const float rw0 = _rechannel_w[0];
+    const float rw1 = _rechannel_w[1];
+    const float rw2 = _rechannel_w[2];
+    for (int f = 0; f < num_frames; f++)
+    {
+      const float x = static_cast<float>(in0[f]);
+      cond[f] = x;
+      lin0[f] = rw0 * x;
+      lin1[f] = rw1 * x;
+      lin2[f] = rw2 * x;
+    }
+  }
+  else
+  #endif
+  {
+    for (int f = 0; f < num_frames; f++)
+    {
+      const float x = static_cast<float>(in0[f]);
+      cond[f] = x;
+      float* lin = &_layer_in[static_cast<size_t>(f) * Channels];
+      for (int c = 0; c < Channels; c++)
+        lin[c] = _rechannel_w[c] * x;
+    }
   }
 
-  // Zero head accumulator.
+  // Zero head accumulator (the NEON CH=3/CH=8 kernels overwrite _head_sum on layer 0).
+  #if !NAM_A2_NEON
   std::memset(_head_sum.data(), 0, static_cast<size_t>(num_frames) * Channels * sizeof(float));
+  #endif
 
   for (int li = 0; li < kNumLayers; li++)
     _layer_forward(li, cond, num_frames);
