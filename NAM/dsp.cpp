@@ -759,19 +759,35 @@ void nam::Conv1x1::process_(const Eigen::Ref<const Eigen::MatrixXf>& input, cons
     }
     else
     {
-      // Generic inline GEMM for any matrix size (avoids Eigen overhead for small matrices)
+      // Generic inline GEMM for any matrix size (avoids Eigen overhead for small matrices).
+      // The outputs are the inner loop, which compilers vectorize; a dot product per output is not
+      // vectorized without fast-math. Each output still adds its products in the order of the inputs.
       for (int f = 0; f < num_frames; f++)
       {
         const float* NAM_RESTRICT in_col = input_ptr + f * in_stride;
         float* NAM_RESTRICT out_col = output_ptr + f * out_ch;
         for (int o = 0; o < out_ch; o++)
         {
-          float sum = 0.0f;
-          for (int i = 0; i < in_ch; i++)
+          out_col[o] = 0.0f;
+        }
+        int i = 0;
+        for (; i + 3 < in_ch; i += 4)
+        {
+          const float* NAM_RESTRICT w = weight_ptr + i * out_ch;
+          const float i0 = in_col[i], i1 = in_col[i + 1], i2 = in_col[i + 2], i3 = in_col[i + 3];
+          for (int o = 0; o < out_ch; o++)
           {
-            sum += weight_ptr[i * out_ch + o] * in_col[i];
+            out_col[o] = out_col[o] + w[o] * i0 + w[out_ch + o] * i1 + w[2 * out_ch + o] * i2 + w[3 * out_ch + o] * i3;
           }
-          out_col[o] = sum;
+        }
+        for (; i < in_ch; i++)
+        {
+          const float* NAM_RESTRICT w = weight_ptr + i * out_ch;
+          const float in_val = in_col[i];
+          for (int o = 0; o < out_ch; o++)
+          {
+            out_col[o] += w[o] * in_val;
+          }
         }
       }
     }
