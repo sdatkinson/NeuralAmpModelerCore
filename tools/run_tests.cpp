@@ -173,6 +173,7 @@ int main()
   test_conv_1x1::test_process_underscore_4x6_matches_reference();
   test_conv_1x1::test_process_underscore_8x6_matches_reference();
   test_conv_1x1::test_process_underscore_4x4_with_bias_matches_reference();
+  test_conv_1x1::test_process_underscore_generic_sizes_match_reference();
 
   test_film::test_set_max_buffer_size();
   test_film::test_process_bias_only();

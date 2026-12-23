@@ -571,4 +571,12 @@ void test_process_underscore_4x4_with_bias_matches_reference()
 {
   test_process_underscore_matches_reference(/*in_channels=*/4, /*out_channels=*/4, /*do_bias=*/true);
 }
+
+void test_process_underscore_generic_sizes_match_reference()
+{
+  // Sizes without a specialized path, with and without inputs left over from the groups of four.
+  test_process_underscore_matches_reference(4, 16, false);
+  test_process_underscore_matches_reference(5, 16, true);
+  test_process_underscore_matches_reference(7, 5, true);
+}
 } // namespace test_conv_1x1
